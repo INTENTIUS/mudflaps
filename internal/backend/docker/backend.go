@@ -1,0 +1,259 @@
+package docker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"regexp"
+	"strings"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/store"
+)
+
+// Name is the backend's name for server.Options.Backend.
+const Name = "docker"
+
+// Config configures the docker backend.
+type Config struct {
+	// Host is the Engine endpoint (DefaultHost when empty).
+	Host string
+	// Prefix starts the name of every network, container and volume mudflaps
+	// creates.
+	Prefix string
+	// Namespace is the value of the LabelNamespace label on every resource
+	// mudflaps creates; it only ever lists, changes or removes resources
+	// carrying it, so instances with different namespaces share a daemon.
+	Namespace string
+	// Platform is the platform images are pulled and containers created for
+	// ("os/arch").
+	Platform string
+	// Clean removes the namespace's leftover resources at startup instead of
+	// refusing to start.
+	Clean bool
+}
+
+// DefaultConfig is the configuration used when nothing is overridden.
+func DefaultConfig() Config {
+	return Config{Host: DefaultHost, Prefix: "mudflaps-", Namespace: "default", Platform: "linux/amd64"}
+}
+
+// The labels mudflaps puts on the resources it creates.
+const (
+	LabelNamespace = "mudflaps.namespace"
+	LabelApp       = "mudflaps.app"
+	LabelMachine   = "mudflaps.machine"
+	LabelInstance  = "mudflaps.instance"
+	LabelRegion    = "mudflaps.region"
+	LabelVolume    = "mudflaps.volume"
+)
+
+// dockerName is what Docker accepts as a container, network or volume name.
+var dockerName = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]*$`)
+
+func (c Config) validate() error {
+	if !dockerName.MatchString(c.Prefix) {
+		return fmt.Errorf("docker prefix %q: want letters, digits, '_', '.' or '-', starting with a letter or digit", c.Prefix)
+	}
+	if !dockerName.MatchString(c.Namespace) {
+		return fmt.Errorf("docker namespace %q: want letters, digits, '_', '.' or '-', starting with a letter or digit", c.Namespace)
+	}
+	if _, _, ok := strings.Cut(c.Platform, "/"); !ok {
+		return fmt.Errorf("docker platform %q: want os/arch, such as linux/amd64", c.Platform)
+	}
+	return nil
+}
+
+// Backend runs machines as containers on a Docker Engine. Apps are bridge
+// networks, volumes are Docker volumes, and every resource carries the
+// namespace label and the configured name prefix.
+type Backend struct {
+	cfg    Config
+	client *Client
+	store  *store.Store
+	log    *slog.Logger
+}
+
+// Open connects to the daemon, negotiates the API version and checks the
+// namespace for resources left by an earlier run: since the store lives in
+// memory and the daemon's resources do not, it refuses to start while any
+// exist, unless cfg.Clean asks to remove them first.
+func Open(ctx context.Context, cfg Config, st *store.Store, log *slog.Logger) (*Backend, error) {
+	if cfg.Host == "" {
+		cfg.Host = DefaultHost
+	}
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
+	}
+	client, err := NewClient(cfg.Host)
+	if err != nil {
+		return nil, err
+	}
+	v, err := client.Negotiate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	b := &Backend{cfg: cfg, client: client, store: st, log: log}
+	if err := b.checkLeftovers(ctx); err != nil {
+		return nil, err
+	}
+	log.Info("docker backend ready", "host", cfg.Host, "engine", v.Version, "api", client.APIVersion(),
+		"namespace", cfg.Namespace, "prefix", cfg.Prefix)
+	return b, nil
+}
+
+// ---- names and labels ----
+
+func (b *Backend) networkName(app string) string { return b.cfg.Prefix + app }
+
+func (b *Backend) containerName(app, machineID string) string {
+	return b.cfg.Prefix + app + "-" + machineID
+}
+
+func (b *Backend) volumeName(app, volumeID string) string { return b.cfg.Prefix + app + "-" + volumeID }
+
+// labels returns the namespace label plus the given key/value pairs.
+func (b *Backend) labels(kv ...string) map[string]string {
+	l := map[string]string{LabelNamespace: b.cfg.Namespace}
+	for i := 0; i+1 < len(kv); i += 2 {
+		l[kv[i]] = kv[i+1]
+	}
+	return l
+}
+
+// filter returns the label filters for the namespace plus "key=value" pairs.
+func (b *Backend) filter(kv ...string) []string {
+	f := []string{LabelNamespace + "=" + b.cfg.Namespace}
+	for i := 0; i+1 < len(kv); i += 2 {
+		f = append(f, kv[i]+"="+kv[i+1])
+	}
+	return f
+}
+
+// ---- startup ----
+
+// checkLeftovers lists the namespace's containers, networks and volumes. With
+// none it returns nil; otherwise it removes them when cfg.Clean is set and
+// fails, naming them, when it is not.
+func (b *Backend) checkLeftovers(ctx context.Context) error {
+	containers, err := b.client.ListContainers(ctx, b.filter())
+	if err != nil {
+		return err
+	}
+	networks, err := b.client.ListNetworks(ctx, b.filter())
+	if err != nil {
+		return err
+	}
+	volumes, err := b.client.ListVolumes(ctx, b.filter())
+	if err != nil {
+		return err
+	}
+	var found []string
+	for _, c := range containers {
+		found = append(found, "container "+strings.TrimPrefix(firstName(c.Names), "/"))
+	}
+	for _, n := range networks {
+		found = append(found, "network "+n.Name)
+	}
+	for _, v := range volumes {
+		found = append(found, "volume "+v.Name)
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	if !b.cfg.Clean {
+		return fmt.Errorf("docker namespace %q already has %d resources from an earlier run (%s); "+
+			"remove them, or start with -docker-clean (MUDFLAPS_DOCKER_CLEAN=1) to have mudflaps remove them",
+			b.cfg.Namespace, len(found), strings.Join(found, ", "))
+	}
+	b.log.Warn("removing leftover docker resources", "namespace", b.cfg.Namespace, "resources", strings.Join(found, ", "))
+	var errs []error
+	for _, c := range containers {
+		if err := b.client.RemoveContainer(ctx, c.ID, true); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	for _, n := range networks {
+		if err := b.client.RemoveNetwork(ctx, n.ID); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	for _, v := range volumes {
+		if err := b.client.RemoveVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func firstName(names []string) string {
+	if len(names) == 0 {
+		return ""
+	}
+	return names[0]
+}
+
+// ---- apps ----
+
+// CreateApp creates the app's bridge network. It is not internal: machines
+// can reach the outside, as on Fly.
+func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
+	_, err := b.client.CreateNetwork(ctx, b.networkName(app.Name), b.labels(LabelApp, app.Name))
+	return err
+}
+
+// DestroyApp removes everything the app has on the daemon: its containers
+// (forcibly), its volumes and its network.
+func (b *Backend) DestroyApp(ctx context.Context, app string) error {
+	containers, err := b.client.ListContainers(ctx, b.filter(LabelApp, app))
+	if err != nil {
+		return err
+	}
+	for _, c := range containers {
+		if err := b.client.RemoveContainer(ctx, c.ID, true); err != nil && !IsNotFound(err) {
+			return err
+		}
+	}
+	volumes, err := b.client.ListVolumes(ctx, b.filter(LabelApp, app))
+	if err != nil {
+		return err
+	}
+	for _, v := range volumes {
+		if err := b.client.RemoveVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
+			return err
+		}
+	}
+	networks, err := b.client.ListNetworks(ctx, b.filter(LabelApp, app))
+	if err != nil {
+		return err
+	}
+	for _, n := range networks {
+		if err := b.client.RemoveNetwork(ctx, n.ID); err != nil && !IsNotFound(err) {
+			return err
+		}
+	}
+	return nil
+}
+
+// ---- volumes ----
+
+// CreateVolume creates the Docker volume behind a volume. Docker volumes have
+// no size: the size stays a record in the store, and extending one only
+// changes that record.
+func (b *Backend) CreateVolume(ctx context.Context, app string, v flaps.Volume) error {
+	return b.client.CreateVolume(ctx, b.volumeName(app, v.ID), b.labels(LabelApp, app, LabelVolume, v.ID))
+}
+
+// DestroyVolume removes the Docker volume. One a container still uses is
+// refused by the daemon.
+func (b *Backend) DestroyVolume(ctx context.Context, app string, v flaps.Volume) error {
+	err := b.client.RemoveVolume(ctx, b.volumeName(app, v.ID), false)
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
+}

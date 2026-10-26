@@ -1,0 +1,182 @@
+package docker
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/store"
+)
+
+// testConfig is the configuration the backend tests open the fake with.
+func testConfig(fd *fakeDaemon) Config {
+	cfg := DefaultConfig()
+	cfg.Host = fd.host()
+	cfg.Prefix = "mf-"
+	cfg.Namespace = "test"
+	return cfg
+}
+
+// openBackend opens a backend on the fake with a fresh store holding app
+// "demo" (org personal).
+func openBackend(t *testing.T, fd *fakeDaemon) (*Backend, *store.Store) {
+	t.Helper()
+	st := store.New()
+	if _, err := st.CreateApp(flaps.App{Name: "demo", Organization: flaps.AppOrganizationInfo{Slug: "personal"}}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(t.Context(), testConfig(fd), st, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	return b, st
+}
+
+func TestOpenValidatesAndConnects(t *testing.T) {
+	fd := newFakeDaemon(t)
+	for _, mutate := range []func(*Config){
+		func(c *Config) { c.Prefix = "" },
+		func(c *Config) { c.Prefix = "-bad" },
+		func(c *Config) { c.Namespace = "" },
+		func(c *Config) { c.Namespace = "has space" },
+		func(c *Config) { c.Platform = "amd64" },
+		func(c *Config) { c.Host = "ftp://nope" },
+		func(c *Config) { c.Host = "tcp://127.0.0.1:1" }, // nobody listens
+	} {
+		cfg := testConfig(fd)
+		mutate(&cfg)
+		if _, err := Open(t.Context(), cfg, store.New(), nil); err == nil {
+			t.Fatalf("Open(%+v) succeeded", cfg)
+		}
+	}
+	if _, err := Open(t.Context(), testConfig(fd), store.New(), nil); err != nil {
+		t.Fatalf("Open with a good config: %v", err)
+	}
+}
+
+// TestOpenRefusesLeftovers: resources of the namespace from an earlier run
+// stop Open, which names them; Clean removes them — and only them.
+func TestOpenRefusesLeftovers(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	cl := fd.client()
+	ctx := t.Context()
+	ours := map[string]string{LabelNamespace: "test"}
+	theirs := map[string]string{LabelNamespace: "other"}
+	_, _ = cl.CreateNetwork(ctx, "mf-old", ours)
+	_ = cl.CreateVolume(ctx, "mf-old-vol_1", ours)
+	id, _ := cl.CreateContainer(ctx, "mf-old-m1", "", ContainerSpec{Image: "app:1", Labels: ours})
+	_ = cl.StartContainer(ctx, id)
+	_, _ = cl.CreateNetwork(ctx, "other-net", theirs)
+	_ = cl.CreateVolume(ctx, "unlabeled", nil)
+	_, _ = cl.CreateContainer(ctx, "someone-else", "", ContainerSpec{Image: "app:1"})
+
+	_, err := Open(ctx, testConfig(fd), store.New(), nil)
+	if err == nil {
+		t.Fatal("Open succeeded with leftovers in its namespace")
+	}
+	for _, name := range []string{"container mf-old-m1", "network mf-old", "volume mf-old-vol_1", "-docker-clean"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Fatalf("Open error %q does not mention %q", err, name)
+		}
+	}
+	if strings.Contains(err.Error(), "other-net") || strings.Contains(err.Error(), "someone-else") {
+		t.Fatalf("Open error %q lists resources outside its namespace", err)
+	}
+	if fd.container("mf-old-m1") == nil {
+		t.Fatal("a refused Open removed something")
+	}
+
+	cfg := testConfig(fd)
+	cfg.Clean = true
+	if _, err := Open(ctx, cfg, store.New(), nil); err != nil {
+		t.Fatalf("Open with Clean: %v", err)
+	}
+	if fd.container("mf-old-m1") != nil {
+		t.Fatal("Clean left the container")
+	}
+	if nets, _ := cl.ListNetworks(ctx, []string{LabelNamespace + "=test"}); len(nets) != 0 {
+		t.Fatalf("Clean left networks: %+v", nets)
+	}
+	if vols, _ := cl.ListVolumes(ctx, []string{LabelNamespace + "=test"}); len(vols) != 0 {
+		t.Fatalf("Clean left volumes: %+v", vols)
+	}
+	if fd.container("someone-else") == nil {
+		t.Fatal("Clean removed a container outside its namespace")
+	}
+	if nets, _ := cl.ListNetworks(ctx, []string{LabelNamespace + "=other"}); len(nets) != 1 {
+		t.Fatal("Clean removed another namespace's network")
+	}
+	if vols, _ := cl.ListVolumes(ctx, nil); len(vols) != 1 || vols[0].Name != "unlabeled" {
+		t.Fatalf("volumes after Clean = %+v, want only the unlabeled one", vols)
+	}
+}
+
+func TestAppNetworks(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, _ := openBackend(t, fd)
+	cl := fd.client()
+	ctx := t.Context()
+
+	if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	if err := b.CreateApp(ctx, flaps.App{Name: "keep"}); err != nil {
+		t.Fatal(err)
+	}
+	nets, _ := cl.ListNetworks(ctx, []string{LabelNamespace + "=test", LabelApp + "=demo"})
+	if len(nets) != 1 || nets[0].Name != "mf-demo" {
+		t.Fatalf("app network = %+v, want mf-demo with the namespace and app labels", nets)
+	}
+
+	// DestroyApp removes the app's containers, volumes and network, and only
+	// those.
+	appLabels := b.labels(LabelApp, "demo")
+	cid, _ := cl.CreateContainer(ctx, "mf-demo-m1", "", ContainerSpec{Image: "app:1", Labels: appLabels})
+	_ = cl.StartContainer(ctx, cid)
+	if err := b.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateVolume(ctx, "keep", flaps.Volume{ID: "vol_2"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.DestroyApp(ctx, "demo"); err != nil {
+		t.Fatalf("DestroyApp: %v", err)
+	}
+	if fd.container(cid) != nil {
+		t.Fatal("DestroyApp left the app's container")
+	}
+	if left, _ := cl.ListNetworks(ctx, []string{LabelApp + "=demo"}); len(left) != 0 {
+		t.Fatalf("DestroyApp left networks: %+v", left)
+	}
+	if left, _ := cl.ListVolumes(ctx, []string{LabelApp + "=demo"}); len(left) != 0 {
+		t.Fatalf("DestroyApp left volumes: %+v", left)
+	}
+	if kept, _ := cl.ListVolumes(ctx, []string{LabelApp + "=keep"}); len(kept) != 1 {
+		t.Fatal("DestroyApp removed another app's volume")
+	}
+	if kept, _ := cl.ListNetworks(ctx, []string{LabelApp + "=keep"}); len(kept) != 1 {
+		t.Fatal("DestroyApp removed another app's network")
+	}
+}
+
+func TestVolumes(t *testing.T) {
+	fd := newFakeDaemon(t)
+	b, _ := openBackend(t, fd)
+	cl := fd.client()
+	ctx := t.Context()
+	if err := b.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_abc"}); err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	vols, _ := cl.ListVolumes(ctx, []string{LabelVolume + "=vol_abc", LabelApp + "=demo", LabelNamespace + "=test"})
+	if len(vols) != 1 || vols[0].Name != "mf-demo-vol_abc" {
+		t.Fatalf("volume = %+v, want mf-demo-vol_abc with its labels", vols)
+	}
+	if err := b.DestroyVolume(ctx, "demo", flaps.Volume{ID: "vol_abc"}); err != nil {
+		t.Fatalf("DestroyVolume: %v", err)
+	}
+	if err := b.DestroyVolume(ctx, "demo", flaps.Volume{ID: "vol_abc"}); err != nil {
+		t.Fatalf("DestroyVolume of a gone volume = %v, want nil", err)
+	}
+}
