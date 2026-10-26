@@ -140,6 +140,9 @@ func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
 	}
 	var current int
 	updated, err := s.store.UpdateVolume(app, vol, func(v *flaps.Volume) error {
+		if err := checkHost("volume", v.HostStatus); err != nil {
+			return err
+		}
 		current = v.SizeGb
 		if req.SizeGb <= v.SizeGb {
 			return errVolumeNotLarger
@@ -147,6 +150,9 @@ func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
 		v.SizeGb = req.SizeGb
 		return nil
 	})
+	if s.handleHostDown(w, err) {
+		return
+	}
 	if errors.Is(err, errVolumeNotLarger) {
 		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("size_gb must be larger than the volume's current size (%d GB)", current))
 		return
@@ -173,7 +179,7 @@ func (s *Server) listVolumeSnapshots(w http.ResponseWriter, r *http.Request) {
 func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 	app, vol := r.PathValue("app"), r.PathValue("vol")
 	v, err := s.store.GetVolume(app, vol)
-	if s.handleVolumeLookup(w, err) {
+	if s.handleVolumeLookup(w, err) || s.handleHostDown(w, checkHost("volume", v.HostStatus)) {
 		return
 	}
 	now := s.clk.Now()
@@ -202,9 +208,13 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
-	// A volume attached to a machine is refused before the backend sees it.
+	// A volume attached to a machine, or on a host that is not ok, is refused
+	// before the backend sees it.
 	if v.AttachedMachine != nil {
 		s.handleVolumeHeld(w, &store.VolumeHeldError{VolumeID: v.ID, MachineID: *v.AttachedMachine})
+		return
+	}
+	if s.handleHostDown(w, checkHost("volume", v.HostStatus)) {
 		return
 	}
 	// Release the backend's volume first: on failure the record stays, so the

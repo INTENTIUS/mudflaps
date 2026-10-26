@@ -511,6 +511,9 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	// GET .../wait?instance_id=<new>&state=started.
 	newInstance := id.Instance()
 	updated, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
 		if req.Config != nil {
 			m.Config = req.Config
 		}
@@ -531,7 +534,7 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
-	if s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
+	if s.handleHostDown(w, err) || s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
 		return
 	}
 	s.backend.Update(app, mID)
@@ -563,6 +566,12 @@ func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 		if !force && !destroyableWithoutForce[m.State] {
 			return errNotStopped
 		}
+		// Only a forced destroy goes ahead without the host.
+		if !force {
+			if err := checkHost("machine", m.HostStatus); err != nil {
+				return err
+			}
+		}
 		m.State = flaps.StateDestroying
 		return nil
 	})
@@ -570,7 +579,7 @@ func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusPreconditionFailed, err.Error())
 		return
 	}
-	if s.handleLookupError(w, err) {
+	if s.handleHostDown(w, err) || s.handleLookupError(w, err) {
 		return
 	}
 	s.leases.Clear(leaseKey(app, mID))
@@ -666,7 +675,8 @@ func (s *Server) signalMachine(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "invalid or missing signal")
 		return
 	}
-	if _, err := s.store.GetMachine(app, mID); s.handleLookupError(w, err) {
+	m, err := s.store.GetMachine(app, mID)
+	if s.handleLookupError(w, err) || s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
 		return
 	}
 	if err := s.backend.Signal(r.Context(), app, mID, in.Signal); err != nil {
@@ -684,11 +694,15 @@ func (s *Server) execMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	if _, err := s.store.GetMachine(app, mID); s.handleLookupError(w, err) {
+	m, err := s.store.GetMachine(app, mID)
+	if s.handleLookupError(w, err) {
 		return
 	}
 	if in.CommandLine() == "" {
 		s.writeError(w, http.StatusBadRequest, "exec requires cmd or command")
+		return
+	}
+	if s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
 		return
 	}
 	res, err := s.backend.Exec(r.Context(), app, mID, in)
@@ -703,7 +717,8 @@ func (s *Server) execMachine(w http.ResponseWriter, r *http.Request) {
 // backend reports a single pid-1 init).
 func (s *Server) psMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
-	if _, err := s.store.GetMachine(app, mID); s.handleLookupError(w, err) {
+	m, err := s.store.GetMachine(app, mID)
+	if s.handleLookupError(w, err) || s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
 		return
 	}
 	procs, err := s.backend.Ps(r.Context(), app, mID)
@@ -728,11 +743,14 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request, transient fl
 	}
 	var prev flaps.MachineState
 	_, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
 		prev = m.State
 		m.State = transient
 		return nil
 	})
-	if s.handleLookupError(w, err) {
+	if s.handleHostDown(w, err) || s.handleLookupError(w, err) {
 		return "", false
 	}
 	s.touch(app, mID)

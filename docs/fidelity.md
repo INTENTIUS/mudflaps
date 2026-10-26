@@ -88,9 +88,16 @@ curl -X PUT "$BASE/_mudflaps/apps/demo/volumes/$VOL/host_status" -d '{"host_stat
 
 While a machine's host is not `ok`, the machine answers its config as
 `incomplete_config` and leaves `config` out, as flaps does when it cannot read
-the full config from the host; setting `ok` again brings `config` back. Other
-operations are not affected yet: a start, stop or exec on an unreachable host
-still succeeds in mudflaps, where Fly would fail it.
+the full config from the host; setting `ok` again brings `config` back.
+
+Operations that need the host fail while it is not `ok`: on a machine, start,
+stop, restart, suspend, update, exec, signal, ps and a destroy without
+`force`; on a volume, extend, snapshot and delete. They answer `503` with an
+`unavailable: the machine's host is unreachable` message and change nothing.
+The spec documents no code for this; mudflaps follows the gRPC-style
+`unavailable` flaps uses in its messages. Reads (get, list, wait, metadata,
+versions, leases) and a destroy with `?force=true` still work. Creating a
+machine that mounts a volume on such a host is not refused yet.
 
 ## Machine config
 

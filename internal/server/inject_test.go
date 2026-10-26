@@ -3,7 +3,9 @@ package server
 import (
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 )
@@ -81,5 +83,118 @@ func TestVolumeHostStatus(t *testing.T) {
 	}
 	if code, _ := h.do(http.MethodPut, "/_mudflaps/apps/demo/volumes/vol_nope/host_status", map[string]any{"host_status": "ok"}, nil); code != http.StatusNotFound {
 		t.Fatalf("inject on a missing volume = %d, want 404", code)
+	}
+}
+
+// TestHostDownRefusesHostOperations: while a machine's host is not ok, the
+// operations that need the host answer 503 and reach neither the store nor the
+// backend; reads and a forced destroy still work.
+func TestHostDownRefusesHostOperations(t *testing.T) {
+	h, rec := newRecordingHarness(t)
+	m := h.createStartedMachine("demo")
+	base := "/v1/apps/demo/machines/" + m.ID
+	inject := "/_mudflaps/apps/demo/machines/" + m.ID + "/host_status"
+	if code, body := h.do(http.MethodPost, base+"/stop", nil, nil); code != http.StatusOK {
+		t.Fatalf("stop: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	if code, body := h.do(http.MethodPut, inject, map[string]any{"host_status": "unreachable"}, nil); code != http.StatusOK {
+		t.Fatalf("inject: %d %s", code, body)
+	}
+	before := len(rec.log())
+
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPost, base + "/start", nil},
+		{http.MethodPost, base + "/stop", nil},
+		{http.MethodPost, base + "/restart", nil},
+		{http.MethodPost, base + "/suspend", nil},
+		{http.MethodPost, base, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}}},
+		{http.MethodPost, base + "/exec", flaps.MachineExecRequest{Cmd: "ls"}},
+		{http.MethodPost, base + "/signal", flaps.SignalRequest{Signal: "SIGTERM"}},
+		{http.MethodGet, base + "/ps", nil},
+		{http.MethodDelete, base, nil}, // a bare destroy needs the host
+	} {
+		code, body := h.do(c.method, c.path, c.body, nil)
+		if code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s on an unreachable host = %d %s, want 503", c.method, c.path, code, body)
+		}
+		if e := decodeFlyGoError(t, body); !strings.HasPrefix(e.Error, "unavailable") {
+			t.Fatalf("503 body = %s, want an unavailable message", body)
+		}
+	}
+	if after := rec.log(); len(after) != before {
+		t.Fatalf("refused operations reached the backend: %v", after[before:])
+	}
+
+	// Reads still work, and the machine is untouched.
+	_, body := h.do(http.MethodGet, base, nil, nil)
+	var got flaps.Machine
+	h.mustJSON(body, &got)
+	if got.State != flaps.StateStopped || got.InstanceID != m.InstanceID {
+		t.Fatalf("machine after refused operations = %s, want it stopped and unchanged", body)
+	}
+	for _, path := range []string{"/v1/apps/demo/machines", base + "/metadata", base + "/versions"} {
+		if code, body := h.do(http.MethodGet, path, nil, nil); code != http.StatusOK {
+			t.Fatalf("GET %s on an unreachable host = %d %s, want 200", path, code, body)
+		}
+	}
+
+	// Back on an ok host the operations work again.
+	if code, body := h.do(http.MethodPut, inject, map[string]any{"host_status": "ok"}, nil); code != http.StatusOK {
+		t.Fatalf("inject ok: %d %s", code, body)
+	}
+	if code, body := h.do(http.MethodPost, base+"/start", nil, nil); code != http.StatusOK {
+		t.Fatalf("start on an ok host = %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+
+	// A forced destroy does not need the host.
+	if code, body := h.do(http.MethodPut, inject, map[string]any{"host_status": "unknown"}, nil); code != http.StatusOK {
+		t.Fatalf("inject unknown: %d %s", code, body)
+	}
+	if code, body := h.do(http.MethodDelete, base+"?force=true", nil, nil); code != http.StatusOK {
+		t.Fatalf("forced destroy on an unknown host = %d %s, want 200", code, body)
+	}
+}
+
+// TestVolumeHostDownRefusesHostOperations: extend, snapshot and delete need the
+// volume's host; reads do not.
+func TestVolumeHostDownRefusesHostOperations(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	base := "/v1/apps/demo/volumes/" + vol.ID
+	inject := "/_mudflaps/apps/demo/volumes/" + vol.ID + "/host_status"
+	if code, body := h.do(http.MethodPut, inject, map[string]any{"host_status": "unreachable"}, nil); code != http.StatusOK {
+		t.Fatalf("inject: %d %s", code, body)
+	}
+	for _, c := range []struct {
+		method, path string
+		body         any
+	}{
+		{http.MethodPut, base + "/extend", flaps.ExtendVolumeRequest{SizeGb: 10}},
+		{http.MethodPost, base + "/snapshots", nil},
+		{http.MethodDelete, base, nil},
+	} {
+		if code, body := h.do(c.method, c.path, c.body, nil); code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s on an unreachable host = %d %s, want 503", c.method, c.path, code, body)
+		}
+	}
+	if got := h.getVolume("demo", vol.ID); got.SizeGb != vol.SizeGb {
+		t.Fatalf("refused extend changed the size to %d", got.SizeGb)
+	}
+	if got := h.snapshots("demo", vol.ID); len(got) != 0 {
+		t.Fatalf("refused snapshot was taken: %+v", got)
+	}
+	if code, body := h.do(http.MethodPut, inject, map[string]any{"host_status": "ok"}, nil); code != http.StatusOK {
+		t.Fatalf("inject ok: %d %s", code, body)
+	}
+	if code, body := h.do(http.MethodPut, base+"/extend", flaps.ExtendVolumeRequest{SizeGb: 10}, nil); code != http.StatusOK {
+		t.Fatalf("extend on an ok host = %d %s", code, body)
 	}
 }

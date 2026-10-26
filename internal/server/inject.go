@@ -1,6 +1,7 @@
 package server
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/intentius/mudflaps/internal/flaps"
@@ -10,6 +11,38 @@ import (
 // surface, not part of the Machines API. Like the UnpullableImage sentinel,
 // each injects a condition real Fly produces on its own, so a client can test
 // how it copes, offline and deterministically.
+
+// hostDownError refuses an operation that needs a host whose status is not
+// "ok". It answers 503 with flaps' gRPC-style "unavailable: …" message; the
+// spec documents no code for this.
+type hostDownError struct {
+	what   string
+	status flaps.HostStatus
+}
+
+func (e hostDownError) Error() string {
+	return "unavailable: the " + e.what + "'s host is " + string(e.status)
+}
+
+// checkHost returns a hostDownError unless the host status is "ok" (or unset,
+// for records made before host status existed).
+func checkHost(what string, status flaps.HostStatus) error {
+	if status == "" || status == flaps.HostStatusOK {
+		return nil
+	}
+	return hostDownError{what: what, status: status}
+}
+
+// handleHostDown writes the 503 for a hostDownError and reports whether it
+// did.
+func (s *Server) handleHostDown(w http.ResponseWriter, err error) bool {
+	var down hostDownError
+	if !errors.As(err, &down) {
+		return false
+	}
+	s.writeError(w, http.StatusServiceUnavailable, down.Error())
+	return true
+}
 
 // hostStatusRequest is the body of the host_status injection routes.
 type hostStatusRequest struct {
