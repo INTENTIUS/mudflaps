@@ -65,7 +65,7 @@ func (s *Server) deleteCertificate(w http.ResponseWriter, r *http.Request) {
 	if s.handleCertLookup(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, struct{}{})
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleCertLookup(w http.ResponseWriter, err error) bool {

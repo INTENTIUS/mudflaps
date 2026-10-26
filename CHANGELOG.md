@@ -49,6 +49,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `200`).
 - Volumes always carry `snapshot_retention` and `auto_backup_enabled` (even
   when zero or `false`) and `attached_alloc_id`, as fly-go's Volume does.
+- `DELETE` of a certificate or an IP assignment answers `204` with no body, as
+  in the spec (was `200 {}`).
 
 ### Fixed
 

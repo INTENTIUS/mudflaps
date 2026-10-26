@@ -1049,9 +1049,9 @@ func TestIPAssignments(t *testing.T) {
 	if len(list.IPs) != 2 {
 		t.Fatalf("expected 2 ips, got %d", len(list.IPs))
 	}
-	// delete one
-	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/ip_assignments/"+ip.IP, nil, nil); code != http.StatusOK {
-		t.Fatalf("delete ip = %d", code)
+	// delete one: 204 with no body, as in the spec
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/ip_assignments/"+ip.IP, nil, nil); code != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("delete ip = %d %q, want 204 with no body", code, body)
 	}
 	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/ip_assignments/9.9.9.9", nil, nil); code != http.StatusNotFound {
 		t.Fatalf("delete missing ip = %d, want 404", code)
@@ -1085,9 +1085,12 @@ func TestCertificates(t *testing.T) {
 	if len(list.Certificates) != 1 || list.Certificates[0].Hostname != "example.com" {
 		t.Fatalf("unexpected cert list: %+v", list)
 	}
-	// delete
-	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusOK {
-		t.Fatalf("delete cert = %d", code)
+	// delete: 204 with no body, as in the spec
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("delete cert = %d %q, want 204 with no body", code, body)
+	}
+	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("delete a deleted cert, want 404")
 	}
 	if code, _ := h.do(http.MethodGet, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusNotFound {
 		t.Fatalf("get after delete = %d, want 404", code)

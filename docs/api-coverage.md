@@ -51,11 +51,11 @@ rather than a misleading success.
 | DELETE | `/v1/apps/{app}/secrets/{name}` | Delete a secret. |
 | GET | `/v1/apps/{app}/ip_assignments` | List allocated IPs. |
 | POST | `/v1/apps/{app}/ip_assignments` | Allocate an IP. |
-| DELETE | `/v1/apps/{app}/ip_assignments/{ip}` | Release an IP. |
+| DELETE | `/v1/apps/{app}/ip_assignments/{ip}` | Release an IP (`204`). |
 | GET | `/v1/apps/{app}/certificates` | List certificates. |
 | POST | `/v1/apps/{app}/certificates` | Add a certificate (shape only; no real ACME). |
 | GET | `/v1/apps/{app}/certificates/{hostname}` | Get a certificate. |
-| DELETE | `/v1/apps/{app}/certificates/{hostname}` | Delete a certificate. |
+| DELETE | `/v1/apps/{app}/certificates/{hostname}` | Delete a certificate (`204`). |
 | GET | `/v1/orgs/{org}/machines` | List machines across the org's apps. |
 | GET | `/v1/orgs/{org}/volumes` | List volumes across the org's apps. |
 | GET | `/v1/platform/regions` | List Fly regions (a static, representative set). |
