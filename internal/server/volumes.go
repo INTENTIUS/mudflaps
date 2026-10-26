@@ -52,6 +52,11 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if err := s.backend.CreateVolume(r.Context(), app, created); err != nil {
+		_, _ = s.store.DeleteVolume(app, created.ID)
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
 	writeJSON(w, http.StatusOK, created)
 }
 
@@ -85,7 +90,18 @@ func (s *Server) updateVolume(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
-	deleted, err := s.store.DeleteVolume(r.PathValue("app"), r.PathValue("vol"))
+	app, vol := r.PathValue("app"), r.PathValue("vol")
+	v, err := s.store.GetVolume(app, vol)
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	// Release the backend's volume first: on failure the record stays, so the
+	// client can retry instead of losing track of the volume.
+	if err := s.backend.DestroyVolume(r.Context(), app, v); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
+	deleted, err := s.store.DeleteVolume(app, vol)
 	if s.handleVolumeLookup(w, err) {
 		return
 	}

@@ -23,6 +23,22 @@ mudflaps -addr :8080
 MUDFLAPS_ADDR=:8080 mudflaps
 ```
 
+## Choose a backend
+
+The backend is what realizes machines, volumes and apps behind the API. Pick it
+with `-backend` or the `MUDFLAPS_BACKEND` environment variable:
+
+```sh
+mudflaps -backend memory
+# or
+MUDFLAPS_BACKEND=memory mudflaps
+```
+
+`memory` is the default and currently the only backend: nothing runs behind a
+machine, states advance on short timers, and `exec`/`ps`/`signal` answer
+deterministically. An unknown name stops mudflaps at startup with the list of
+available backends.
+
 ## Point a client at it
 
 Machines-API clients read a base-URL override from the environment. Set it to
@@ -61,5 +77,5 @@ curl -s "$BASE/v1/apps/demo/machines/$MID" | jq '{id, state, instance_id}'
 curl -s http://localhost:4280/_mudflaps/health | jq
 ```
 
-The response reports the running version and lists implemented and roadmap
-paths.
+The response reports the running version and backend, and lists implemented
+and roadmap paths.

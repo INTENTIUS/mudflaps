@@ -6,6 +6,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Machine backends. The machine lifecycle (create, start, stop, restart,
+  suspend, update, destroy), `exec`/`signal`/`ps`, volumes and apps now go
+  through a backend interface (`internal/backend`), so a backend that runs real
+  workloads can sit behind the same API. The existing in-memory state machine
+  is the `memory` backend: the default, with unchanged behavior. Select a
+  backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
+  startup. `/_mudflaps/health` reports the running backend.
+
 ## [0.5.0] - 2026-07-16
 
 ### Added

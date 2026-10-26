@@ -1,0 +1,66 @@
+package machine
+
+import (
+	"context"
+	"testing"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+)
+
+func TestMemoryExecEchoesCommandLine(t *testing.T) {
+	_, _, a := newFixture(t)
+	cases := []struct {
+		req  flaps.MachineExecRequest
+		want string
+	}{
+		{flaps.MachineExecRequest{Command: []string{"echo", "hi"}}, "echo hi\n"},
+		// The deprecated single-string cmd wins over command.
+		{flaps.MachineExecRequest{Cmd: "ls -l", Command: []string{"ignored"}}, "ls -l\n"},
+	}
+	for _, c := range cases {
+		res, err := a.Exec(context.Background(), "demo", "m1", c.req)
+		if err != nil {
+			t.Fatalf("Exec(%+v): %v", c.req, err)
+		}
+		if res.ExitCode != 0 || res.Stdout != c.want || res.Stderr != "" {
+			t.Fatalf("Exec(%+v) = %+v, want exit 0 and stdout %q", c.req, res, c.want)
+		}
+	}
+}
+
+func TestMemoryPsReportsInit(t *testing.T) {
+	_, _, a := newFixture(t)
+	procs, err := a.Ps(context.Background(), "demo", "m1")
+	if err != nil {
+		t.Fatalf("Ps: %v", err)
+	}
+	if len(procs) != 1 || procs[0].PID != 1 || procs[0].Command != "/init" || procs[0].ListenSockets == nil {
+		t.Fatalf("Ps = %+v, want a single pid-1 /init with an empty socket list", procs)
+	}
+}
+
+// The memory backend has no resources outside the store, so every resource
+// operation succeeds without touching it.
+func TestMemoryResourceOpsSucceed(t *testing.T) {
+	s, _, a := newFixture(t)
+	seed(t, s)
+	ctx := context.Background()
+	if err := a.Signal(ctx, "demo", "m1", "SIGTERM"); err != nil {
+		t.Fatalf("Signal: %v", err)
+	}
+	if err := a.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	if err := a.DestroyVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+		t.Fatalf("DestroyVolume: %v", err)
+	}
+	if err := a.CreateApp(ctx, flaps.App{Name: "other"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	if err := a.DestroyApp(ctx, "demo"); err != nil {
+		t.Fatalf("DestroyApp: %v", err)
+	}
+	if got := stateOf(t, s); got != flaps.StateCreating {
+		t.Fatalf("state = %q after resource ops, want it untouched (creating)", got)
+	}
+}

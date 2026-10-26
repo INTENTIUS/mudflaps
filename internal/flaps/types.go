@@ -384,6 +384,16 @@ type MachineExecRequest struct {
 	Timeout   int      `json:"timeout,omitempty"`
 }
 
+// CommandLine returns the requested command as one string: Cmd when set,
+// otherwise Command joined with spaces. An empty result means the request names
+// no command.
+func (r MachineExecRequest) CommandLine() string {
+	if r.Cmd != "" {
+		return r.Cmd
+	}
+	return strings.Join(r.Command, " ")
+}
+
 // ExecResponse is the result of POST .../exec (fly-go flydv1.ExecResponse).
 type ExecResponse struct {
 	ExitCode   int    `json:"exit_code"`

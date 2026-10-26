@@ -25,7 +25,7 @@ Testing a Machines-API client, such as an infrastructure-as-code applier, requir
 - Synchronous version churn: an update mints a new `instance_id`, marks the prior version `replaced`, and returns the new version in the response.
 - Deploy-failure injection: a machine whose `config.image` is the sentinel `mudflaps/unpullable` settles into `failed` instead of `started`, modeling a boot-time image-pull failure ("unable to pull image, canceling deploy"). A client that waits for `started` observes a deploy that never comes up — its failure path, tested offline.
 - `/wait` long-poll that blocks until a target state or returns `408`; the deadline is measured on the injected clock, so timeouts are deterministic in tests.
-- A `/_mudflaps/health` endpoint that reports the implemented paths; the roadmap is currently empty — every documented endpoint mudflaps targets is built.
+- A `/_mudflaps/health` endpoint that reports the running backend and the implemented paths; the roadmap is currently empty — every documented endpoint mudflaps targets is built.
 - Single static binary and distroless container image; no runtime dependencies.
 
 ## Quick start
@@ -52,6 +52,11 @@ export FLY_FLAPS_BASE_URL=http://localhost:4280
 
 The listen address is configurable with `-addr` or `MUDFLAPS_ADDR` (default
 `:4280`, matching Fly's internal `_api.internal:4280`).
+
+What sits behind the machines is chosen with `-backend` or `MUDFLAPS_BACKEND`.
+`memory`, the default and currently the only backend, runs nothing: it moves
+machines through their states on short timers. An unknown name stops mudflaps
+at startup.
 
 ## Usage example
 
