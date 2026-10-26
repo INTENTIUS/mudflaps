@@ -52,6 +52,8 @@ func run() error {
 		"docker backend: remove the namespace's leftover resources at startup instead of refusing to start")
 	dockerCleanOnExit := flag.Bool("docker-clean-on-exit", envBool("MUDFLAPS_DOCKER_CLEAN_ON_EXIT"),
 		"docker backend: remove all of the namespace's resources when mudflaps stops")
+	dockerSelf := flag.String("docker-self", os.Getenv("MUDFLAPS_DOCKER_SELF"),
+		"docker backend: the container mudflaps runs in (ID or name); detected when empty")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -75,6 +77,7 @@ func run() error {
 			Clean:     *dockerClean,
 
 			CleanOnExit: *dockerCleanOnExit,
+			Self:        *dockerSelf,
 		},
 	})
 	if err != nil {

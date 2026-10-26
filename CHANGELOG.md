@@ -67,6 +67,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `-docker-clean-on-exit` / `MUDFLAPS_DOCKER_CLEAN_ON_EXIT`: the docker backend
   removes all of its namespace's resources when mudflaps stops (off by
   default), so a `compose down`/`up` cycle starts clean.
+- The docker backend knows where each machine listens (its IP on the app's
+  network). When mudflaps runs in a container — `MUDFLAPS_DOCKER_SELF`, or
+  detected from `/proc/self/mountinfo` — it joins every app's network as the
+  app is created and leaves it before the network is removed.
 
 ### Changed
 

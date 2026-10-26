@@ -15,7 +15,10 @@ import (
 	"github.com/intentius/mudflaps/internal/store"
 )
 
-var _ backend.Backend = (*Backend)(nil)
+var (
+	_ backend.Backend   = (*Backend)(nil)
+	_ backend.Addresser = (*Backend)(nil)
+)
 
 // Config configures the docker backend.
 type Config struct {
@@ -37,6 +40,10 @@ type Config struct {
 	// CleanOnExit removes all of the namespace's resources when the backend
 	// closes, so the next start finds none (for compose down/up cycles).
 	CleanOnExit bool
+	// Self is the container mudflaps runs in (ID or name), which joins every
+	// app's network to reach its machines. Empty: detected from
+	// /proc/self/mountinfo, or none when mudflaps runs on the host.
+	Self string
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
@@ -79,6 +86,8 @@ type Backend struct {
 	store  *store.Store
 	clk    clock.Clock
 	log    *slog.Logger
+	// self is the ID of the container mudflaps runs in ("" on the host).
+	self string
 
 	// ctx bounds the background work; Close cancels it.
 	ctx      context.Context
@@ -124,6 +133,9 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 		return nil, err
 	}
 	b := &Backend{cfg: cfg, client: client, store: st, clk: clk, log: log}
+	if err := b.resolveSelf(ctx); err != nil {
+		return nil, err
+	}
 	if err := b.checkLeftovers(ctx); err != nil {
 		return nil, err
 	}
@@ -131,7 +143,7 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	b.watchers.Add(1)
 	go b.watch()
 	log.Info("docker backend ready", "host", cfg.Host, "engine", v.Version, "api", client.APIVersion(),
-		"namespace", cfg.Namespace, "prefix", cfg.Prefix)
+		"namespace", cfg.Namespace, "prefix", cfg.Prefix, "self", b.self)
 	return b, nil
 }
 
@@ -211,6 +223,7 @@ func (b *Backend) removeNamespace(ctx context.Context, r namespaceResources) err
 		}
 	}
 	for _, n := range r.networks {
+		b.leaveNetwork(ctx, n.ID)
 		if err := b.client.RemoveNetwork(ctx, n.ID); err != nil && !IsNotFound(err) {
 			errs = append(errs, err)
 		}
@@ -253,11 +266,19 @@ func firstName(names []string) string {
 
 // ---- apps ----
 
-// CreateApp creates the app's bridge network. It is not internal: machines
-// can reach the outside, as on Fly.
+// CreateApp creates the app's bridge network — not internal: machines can
+// reach the outside, as on Fly — and joins mudflaps' own container to it when
+// it runs in one.
 func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
-	_, err := b.client.CreateNetwork(ctx, b.networkName(app.Name), b.labels(LabelApp, app.Name))
-	return err
+	id, err := b.client.CreateNetwork(ctx, b.networkName(app.Name), b.labels(LabelApp, app.Name))
+	if err != nil {
+		return err
+	}
+	if err := b.joinNetwork(ctx, id); err != nil {
+		_ = b.client.RemoveNetwork(ctx, id)
+		return fmt.Errorf("joining the app network: %w", err)
+	}
+	return nil
 }
 
 // DestroyApp removes everything the app has on the daemon: its containers
@@ -286,6 +307,7 @@ func (b *Backend) DestroyApp(ctx context.Context, app string) error {
 		return err
 	}
 	for _, n := range networks {
+		b.leaveNetwork(ctx, n.ID)
 		if err := b.client.RemoveNetwork(ctx, n.ID); err != nil && !IsNotFound(err) {
 			return err
 		}

@@ -32,6 +32,19 @@ func (c *Client) CreateNetwork(ctx context.Context, name string, labels map[stri
 	return out.ID, err
 }
 
+// ConnectNetwork attaches a container to a network.
+func (c *Client) ConnectNetwork(ctx context.Context, network, container string) error {
+	return c.do(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/connect", nil,
+		map[string]any{"Container": container}, nil)
+}
+
+// DisconnectNetwork detaches a container from a network; force detaches it
+// even when it is not running.
+func (c *Client) DisconnectNetwork(ctx context.Context, network, container string, force bool) error {
+	return c.do(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/disconnect", nil,
+		map[string]any{"Container": container, "Force": force}, nil)
+}
+
 // RemoveNetwork removes a network by ID or name.
 func (c *Client) RemoveNetwork(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/networks/"+url.PathEscape(id), nil, nil, nil)
@@ -277,6 +290,15 @@ type ContainerInspect struct {
 	HostConfig struct {
 		RestartPolicy RestartPolicy `json:"RestartPolicy"`
 	} `json:"HostConfig"`
+	NetworkSettings struct {
+		Networks map[string]EndpointAddress `json:"Networks"`
+	} `json:"NetworkSettings"`
+}
+
+// EndpointAddress is a container's address on one network.
+type EndpointAddress struct {
+	IPAddress         string `json:"IPAddress"`
+	GlobalIPv6Address string `json:"GlobalIPv6Address"`
 }
 
 // InspectContainer inspects a container by ID or name.

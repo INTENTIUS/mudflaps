@@ -36,6 +36,13 @@ const (
 	Docker = "docker"
 )
 
+// Addresser is implemented by backends whose machines can be reached over the
+// network, which the proxy needs: MachineAddr returns the host (an IP or a
+// name) where the machine's ports listen, as seen from mudflaps.
+type Addresser interface {
+	MachineAddr(ctx context.Context, app, machineID string) (string, error)
+}
+
 // Backend realizes machine lifecycle operations and the resources around them.
 // Methods are called concurrently from request handlers and must be safe for
 // concurrent use.

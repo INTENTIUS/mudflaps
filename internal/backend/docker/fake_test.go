@@ -54,9 +54,10 @@ type fakeFile struct {
 }
 
 type fakeNetwork struct {
-	ID     string
-	Name   string
-	Labels map[string]string
+	ID      string
+	Name    string
+	Labels  map[string]string
+	Members map[string]bool // containers connected after creation
 }
 
 type fakeVolume struct {
@@ -155,6 +156,31 @@ func (fd *fakeDaemon) crash(ref string, exitCode int, oom bool) {
 	}
 }
 
+// network finds a network by ID or name; callers hold fd.mu.
+func (fd *fakeDaemon) network(ref string) *fakeNetwork {
+	for id, n := range fd.networks {
+		if id == ref || n.Name == ref {
+			return n
+		}
+	}
+	return nil
+}
+
+// networkMembers returns the containers connected to a network after creation.
+func (fd *fakeDaemon) networkMembers(ref string) []string {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n := fd.network(ref)
+	if n == nil {
+		return nil
+	}
+	var out []string
+	for id := range n.Members {
+		out = append(out, id)
+	}
+	return out
+}
+
 func (fd *fakeDaemon) find(ref string) *fakeContainer {
 	if c, ok := fd.containers[ref]; ok {
 		return c
@@ -233,11 +259,33 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSONFake(w, 200, out)
+	case r.Method == http.MethodPost && len(seg) == 3 && seg[0] == "networks" && (seg[2] == "connect" || seg[2] == "disconnect"):
+		n := fd.network(seg[1])
+		if n == nil {
+			fakeError(w, 404, "network "+seg[1]+" not found")
+			return
+		}
+		var in struct{ Container string }
+		_ = json.NewDecoder(r.Body).Decode(&in)
+		c := fd.find(in.Container)
+		if c == nil {
+			fakeError(w, 404, "No such container: "+in.Container)
+			return
+		}
+		if n.Members == nil {
+			n.Members = map[string]bool{}
+		}
+		if seg[2] == "connect" {
+			n.Members[c.ID] = true
+		} else {
+			delete(n.Members, c.ID)
+		}
+		w.WriteHeader(200)
 	case r.Method == http.MethodDelete && len(seg) == 2 && seg[0] == "networks":
 		for id, n := range fd.networks {
 			if id == seg[1] || n.Name == seg[1] {
 				for _, c := range fd.containers {
-					if c.Spec.HostConfig.NetworkMode == n.Name {
+					if c.Spec.HostConfig.NetworkMode == n.Name || n.Members[c.ID] {
 						fakeError(w, 403, "error while removing network: network "+n.Name+" has active endpoints")
 						return
 					}
@@ -379,6 +427,11 @@ func (fd *fakeDaemon) serveContainer(w http.ResponseWriter, r *http.Request, c *
 		out.ID, out.Name, out.State = c.ID, "/"+c.Name, c.State
 		out.Config.Labels = c.Spec.Labels
 		out.HostConfig.RestartPolicy = c.Spec.HostConfig.RestartPolicy
+		if c.State.Running && c.Spec.HostConfig.NetworkMode != "" {
+			out.NetworkSettings.Networks = map[string]EndpointAddress{
+				c.Spec.HostConfig.NetworkMode: {IPAddress: fakeIP(c.ID)},
+			}
+		}
 		writeJSONFake(w, 200, out)
 	case op == "start":
 		if c.State.Running {
@@ -524,6 +577,11 @@ func writeJSONFake(w http.ResponseWriter, code int, v any) {
 
 func fakeError(w http.ResponseWriter, code int, msg string) {
 	writeJSONFake(w, code, map[string]string{"message": msg})
+}
+
+// fakeIP is the address the fake gives a running container on its network.
+func fakeIP(id string) string {
+	return "172.30.0." + fmt.Sprint(int(id[len(id)-1]-'0')+10)
 }
 
 // fakeFrame encodes one multiplexed stream frame.
