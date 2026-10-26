@@ -131,6 +131,18 @@ the same name, or with no name at all, answers `201` with the app the first
 request created. The same key with a different name is rejected (`422`).
 Once that app is deleted the key no longer answers for it.
 
+An app reads back with the spec's App shape: an opaque `id`, an
+`internal_numeric_id`, `organization` as an object (`slug`, `name`,
+`internal_numeric_id`; the name is the slug, since mudflaps knows no
+organization names), `status`, `network` and its `network_cidr` (one `/48` per
+organization and network, `fdaa:0:N::/48`), and `machine_count` and
+`volume_count` computed at read time. Machine `private_ip`s are not yet drawn
+from that range.
+
+The spec gives the create response as `{id, created_at}`; mudflaps answers with
+the whole App, which carries the `id` and is what fly-go decodes it into.
+`created_at` is not modeled.
+
 ## Errors
 
 Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A

@@ -94,3 +94,64 @@ func TestCreateAppIdempotencyKey(t *testing.T) {
 		t.Fatalf("create after delete = %d %s, want 201", code, out)
 	}
 }
+
+// TestAppShapeMatchesSpec pins the App schema: ids, the organization as an
+// object, the network and its CIDR, and live machine and volume counts.
+func TestAppShapeMatchesSpec(t *testing.T) {
+	h := newHarness(t)
+	create := func(name, org, network string) flaps.App {
+		t.Helper()
+		code, app, out := h.createAppRaw(map[string]any{"name": name, "org_slug": org, "network": network})
+		if code != http.StatusCreated {
+			t.Fatalf("create %s = %d %s", name, code, out)
+		}
+		return app
+	}
+	web := create("web", "acme", "")
+	api := create("api", "acme", "")
+	blue := create("blue", "acme", "blue")
+	other := create("other", "personal", "")
+
+	// The wire names: organization is an object, every member is present.
+	_, body := h.do(http.MethodGet, "/v1/apps/web", nil, nil)
+	raw := decodeAny(t, body).(map[string]any)
+	for _, k := range []string{"id", "name", "internal_numeric_id", "organization", "status", "network", "network_cidr", "machine_count", "volume_count"} {
+		if _, ok := raw[k]; !ok {
+			t.Fatalf("GET app %s lacks %q", body, k)
+		}
+	}
+	if org, ok := raw["organization"].(map[string]any); !ok || org["slug"] != "acme" || org["name"] == "" || org["internal_numeric_id"] == nil {
+		t.Fatalf("organization = %v, want an object with slug acme", raw["organization"])
+	}
+
+	if web.ID == "" || web.ID == api.ID || web.InternalNumericID == api.InternalNumericID {
+		t.Fatalf("apps need distinct ids: %+v %+v", web, api)
+	}
+	if web.Network != "default" || web.NetworkCIDR == "" || web.NetworkCIDR != api.NetworkCIDR {
+		t.Fatalf("apps on one org's default network share it: %+v %+v", web, api)
+	}
+	if blue.NetworkCIDR == web.NetworkCIDR || other.NetworkCIDR == web.NetworkCIDR {
+		t.Fatalf("other networks need their own CIDR: %s %s %s", web.NetworkCIDR, blue.NetworkCIDR, other.NetworkCIDR)
+	}
+	if web.Organization.InternalNumericID != api.Organization.InternalNumericID ||
+		web.Organization.InternalNumericID == other.Organization.InternalNumericID {
+		t.Fatalf("organization numbers: %+v %+v %+v", web.Organization, api.Organization, other.Organization)
+	}
+
+	// Counts follow the app's machines and volumes.
+	if web.MachineCount != 0 || web.VolumeCount != 0 {
+		t.Fatalf("new app counts = %d/%d, want 0/0", web.MachineCount, web.VolumeCount)
+	}
+	if code, out := h.do(http.MethodPost, "/v1/apps/web/machines", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx"}}, nil); code != http.StatusOK {
+		t.Fatalf("create machine = %d %s", code, out)
+	}
+	if code, out := h.do(http.MethodPost, "/v1/apps/web/volumes", flaps.CreateVolumeRequest{Name: "data"}, nil); code != http.StatusOK {
+		t.Fatalf("create volume = %d %s", code, out)
+	}
+	_, body = h.do(http.MethodGet, "/v1/apps/web", nil, nil)
+	var got flaps.App
+	h.mustJSON(body, &got)
+	if got.MachineCount != 1 || got.VolumeCount != 1 || got.ID != web.ID {
+		t.Fatalf("GET app after a machine and a volume = %s, want counts 1/1", body)
+	}
+}

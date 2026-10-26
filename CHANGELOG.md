@@ -23,6 +23,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   clients such as fly-go, reading `status` as a string, could not decode).
   Creating an app whose name is taken answers `422` with
   `"status": "name_taken"` and `Name has already been taken` (was `409`).
+- Apps read back with the spec's App shape: `id`, `internal_numeric_id`,
+  `organization` as an object (`slug`, `name`, `internal_numeric_id`) instead
+  of the slug string, `network`, `network_cidr`, and live `machine_count` and
+  `volume_count`.
 - `POST /v1/apps` takes the spec's body: `name` (with `app_name` still accepted
   as an alias), `network` (kept on the app, `default` when omitted) and
   `enable_subdomains` (accepted, not modeled). An `idempotency_key` makes a

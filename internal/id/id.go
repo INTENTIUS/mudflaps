@@ -32,6 +32,14 @@ func Instance() string {
 	return string(out)
 }
 
+// App returns a 16-character lowercase hex identifier for an app. Fly's app
+// IDs are opaque strings; this one only has to be unique.
+func App() string {
+	b := make([]byte, 8)
+	mustRead(b)
+	return hex.EncodeToString(b)
+}
+
 // Volume returns a "vol_"-prefixed identifier, matching the shape of Fly volume
 // IDs (for example "vol_0abc12de34fg56hi").
 func Volume() string {

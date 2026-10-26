@@ -5,9 +5,11 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"sync"
 
 	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/id"
 )
 
 // Sentinel errors returned by the store.
@@ -30,6 +32,11 @@ type Store struct {
 	apps map[string]*appEntry
 	// idempotency maps an app-create idempotency key to the app it created.
 	idempotency map[string]*appEntry
+	// lastAppID numbers apps; orgIDs numbers organizations by slug; networks
+	// numbers private networks by "org/network", each owning one /48.
+	lastAppID int64
+	orgIDs    map[string]int64
+	networks  map[string]int
 }
 
 type appEntry struct {
@@ -44,7 +51,12 @@ type appEntry struct {
 
 // New returns an empty store.
 func New() *Store {
-	return &Store{apps: make(map[string]*appEntry), idempotency: make(map[string]*appEntry)}
+	return &Store{
+		apps:        make(map[string]*appEntry),
+		idempotency: make(map[string]*appEntry),
+		orgIDs:      make(map[string]int64),
+		networks:    make(map[string]int),
+	}
 }
 
 // CreateApp records a new app. It returns ErrAppExists if the name is taken.
@@ -65,14 +77,12 @@ func (s *Store) CreateAppIdempotent(app flaps.App, key string) (_ flaps.App, cre
 		if app.Name != e.app.Name {
 			return flaps.App{}, false, ErrIdempotencyMismatch
 		}
-		return e.app, false, nil
+		return e.view(), false, nil
 	}
 	if _, ok := s.apps[app.Name]; ok {
 		return flaps.App{}, false, ErrAppExists
 	}
-	if app.Status == "" {
-		app.Status = "deployed"
-	}
+	s.identify(&app)
 	e := &appEntry{
 		app:      app,
 		machines: make(map[string]*flaps.Machine),
@@ -85,7 +95,46 @@ func (s *Store) CreateAppIdempotent(app flaps.App, key string) (_ flaps.App, cre
 	if key != "" {
 		s.idempotency[key] = e
 	}
-	return app, true, nil
+	return e.view(), true, nil
+}
+
+// identify fills in what the platform assigns a new app: its IDs, the
+// organization's number and name, the network and its CIDR, and the initial
+// status. Callers must hold s.mu.
+func (s *Store) identify(app *flaps.App) {
+	s.lastAppID++
+	app.ID = id.App()
+	app.InternalNumericID = s.lastAppID
+	org := &app.Organization
+	if org.Slug != "" {
+		if _, ok := s.orgIDs[org.Slug]; !ok {
+			s.orgIDs[org.Slug] = int64(len(s.orgIDs) + 1)
+		}
+		org.InternalNumericID = s.orgIDs[org.Slug]
+		if org.Name == "" {
+			org.Name = org.Slug
+		}
+	}
+	if app.Network == "" {
+		app.Network = "default"
+	}
+	key := org.Slug + "/" + app.Network
+	if _, ok := s.networks[key]; !ok {
+		s.networks[key] = len(s.networks) + 1
+	}
+	app.NetworkCIDR = fmt.Sprintf("fdaa:0:%x::/48", s.networks[key])
+	if app.Status == "" {
+		app.Status = "deployed"
+	}
+}
+
+// view returns the app as read: its record plus the counts computed from the
+// entry. Callers must hold s.mu.
+func (e *appEntry) view() flaps.App {
+	app := e.app
+	app.MachineCount = len(e.machines)
+	app.VolumeCount = len(e.volumes)
+	return app
 }
 
 // AppByIdempotencyKey returns the app an idempotency key created, or
@@ -97,7 +146,7 @@ func (s *Store) AppByIdempotencyKey(key string) (flaps.App, error) {
 	if e == nil {
 		return flaps.App{}, ErrAppNotFound
 	}
-	return e.app, nil
+	return e.view(), nil
 }
 
 // idempotentApp returns the live app key created, or nil; callers must hold
@@ -121,7 +170,7 @@ func (s *Store) GetApp(name string) (flaps.App, error) {
 	if !ok {
 		return flaps.App{}, ErrAppNotFound
 	}
-	return e.app, nil
+	return e.view(), nil
 }
 
 // ListApps returns every app in an unspecified order.
@@ -130,7 +179,7 @@ func (s *Store) ListApps() []flaps.App {
 	defer s.mu.RUnlock()
 	out := make([]flaps.App, 0, len(s.apps))
 	for _, e := range s.apps {
-		out = append(out, e.app)
+		out = append(out, e.view())
 	}
 	return out
 }
@@ -600,7 +649,7 @@ func (s *Store) ListMachinesByOrg(org string) []flaps.Machine {
 	defer s.mu.RUnlock()
 	var out []flaps.Machine
 	for _, e := range s.apps {
-		if e.app.Organization != org {
+		if e.app.Organization.Slug != org {
 			continue
 		}
 		for _, m := range e.machines {
@@ -619,7 +668,7 @@ func (s *Store) ListVolumesByOrg(org string) []flaps.Volume {
 	defer s.mu.RUnlock()
 	var out []flaps.Volume
 	for _, e := range s.apps {
-		if e.app.Organization != org {
+		if e.app.Organization.Slug != org {
 			continue
 		}
 		for _, v := range e.volumes {

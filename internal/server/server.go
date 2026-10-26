@@ -292,7 +292,11 @@ func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 	if network == "" {
 		network = "default"
 	}
-	app, created, err := s.store.CreateAppIdempotent(flaps.App{Name: name, Organization: req.OrgSlug, Network: network}, req.IdempotencyKey)
+	app, created, err := s.store.CreateAppIdempotent(flaps.App{
+		Name:         name,
+		Organization: flaps.AppOrganizationInfo{Slug: req.OrgSlug},
+		Network:      network,
+	}, req.IdempotencyKey)
 	switch {
 	case errors.Is(err, store.ErrIdempotencyMismatch):
 		s.writeError(w, http.StatusUnprocessableEntity, err.Error())

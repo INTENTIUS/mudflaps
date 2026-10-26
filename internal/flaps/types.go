@@ -200,12 +200,28 @@ type CreateMachineRequest struct {
 	LeaseNonce string         `json:"lease_nonce,omitempty"`
 }
 
-// App is a Fly application as exposed by flaps.
+// App is a Fly application as exposed by flaps (the spec's App schema; fly-go's
+// flaps.App).
 type App struct {
-	Name         string `json:"name"`
-	Organization string `json:"organization,omitempty"`
-	Status       string `json:"status,omitempty"`
-	Network      string `json:"network,omitempty"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name"`
+	InternalNumericID int64               `json:"internal_numeric_id"`
+	Organization      AppOrganizationInfo `json:"organization"`
+	Status            string              `json:"status"`
+	// Network is the name of the organization's private network the app is
+	// attached to; NetworkCIDR is that network's IPv6 range.
+	Network     string `json:"network"`
+	NetworkCIDR string `json:"network_cidr"`
+	// MachineCount and VolumeCount are computed when the app is read.
+	MachineCount int `json:"machine_count"`
+	VolumeCount  int `json:"volume_count"`
+}
+
+// AppOrganizationInfo identifies the organization that owns an app.
+type AppOrganizationInfo struct {
+	Name              string `json:"name"`
+	Slug              string `json:"slug"`
+	InternalNumericID int64  `json:"internal_numeric_id"`
 }
 
 // CreateAppRequest is the body of POST /v1/apps. Name is the spec's field;
