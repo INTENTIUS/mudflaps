@@ -1,0 +1,371 @@
+//go:build docker
+
+// Integration tests against the real Docker daemon at MUDFLAPS_DOCKER_HOST
+// (default: the local socket). They run only with -tags docker:
+//
+//	go test -tags docker -run Integration ./internal/backend/docker/
+//
+// They build their own workload image FROM scratch from testdata/machine, so
+// nothing is pulled; every resource lives in a namespace of its own, and the
+// run fails if any container, network or volume of it is left at the end.
+
+package docker
+
+import (
+	"archive/tar"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/store"
+)
+
+var (
+	itNamespace string // this run's namespace
+	itImage     string // this run's workload image
+	itHost      string
+)
+
+func init() { settleTimeout = time.Minute }
+
+func TestMain(m *testing.M) {
+	itHost = os.Getenv("MUDFLAPS_DOCKER_HOST")
+	if itHost == "" {
+		itHost = DefaultHost
+	}
+	suffix := randomHex(4)
+	itNamespace = "itest-" + suffix
+	itImage = "mudflaps-itest-machine:" + suffix
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	client, err := NewClient(itHost)
+	if err == nil {
+		_, err = client.Negotiate(ctx)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "integration: no docker daemon:", err)
+		os.Exit(1)
+	}
+	if err := buildImage(ctx, client); err != nil {
+		fmt.Fprintln(os.Stderr, "integration: building the workload image:", err)
+		os.Exit(1)
+	}
+	code := m.Run()
+	if left := leftovers(ctx, client); len(left) > 0 {
+		fmt.Fprintln(os.Stderr, "integration: resources left behind:", strings.Join(left, ", "))
+		code = 1
+	}
+	if err := removeImage(ctx, client); err != nil {
+		fmt.Fprintln(os.Stderr, "integration: removing the workload image:", err)
+		code = 1
+	}
+	os.Exit(code)
+}
+
+func randomHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// buildImage compiles testdata/machine for linux/amd64 and builds it into a
+// FROM scratch image through the Engine's build endpoint.
+func buildImage(ctx context.Context, c *Client) error {
+	dir, err := os.MkdirTemp("", "mudflaps-itest-")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	bin := filepath.Join(dir, "machine")
+	build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", bin, "./testdata/machine")
+	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
+	if out, err := build.CombinedOutput(); err != nil {
+		return fmt.Errorf("go build: %v: %s", err, out)
+	}
+	binary, err := os.ReadFile(bin)
+	if err != nil {
+		return err
+	}
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	dockerfile := "FROM scratch\nCOPY machine /machine\nENTRYPOINT [\"/machine\"]\n"
+	for _, f := range []struct {
+		name string
+		mode int64
+		data []byte
+	}{{"Dockerfile", 0o644, []byte(dockerfile)}, {"machine", 0o755, binary}} {
+		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.data)), Typeflag: tar.TypeReg}); err != nil {
+			return err
+		}
+		if _, err := tw.Write(f.data); err != nil {
+			return err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return err
+	}
+	q := url.Values{"t": {itImage}, "rm": {"true"}, "forcerm": {"true"}, "platform": {"linux/amd64"}, "version": {"1"}}
+	resp, err := c.send(ctx, http.MethodPost, "/v"+c.APIVersion()+"/build", q, &buf, "application/x-tar")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var msg struct {
+			Error string `json:"error"`
+		}
+		if err := dec.Decode(&msg); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		if msg.Error != "" {
+			return errors.New(msg.Error)
+		}
+	}
+}
+
+func removeImage(ctx context.Context, c *Client) error {
+	resp, err := c.send(ctx, http.MethodDelete, "/v"+c.APIVersion()+"/images/"+itImage, url.Values{"force": {"true"}}, nil, "")
+	if err != nil {
+		return err
+	}
+	return decodeBody(resp, nil)
+}
+
+// leftovers lists what the run's namespace still holds, removing it so a
+// failed run does not leak.
+func leftovers(ctx context.Context, c *Client) []string {
+	filter := []string{LabelNamespace + "=" + itNamespace}
+	var left []string
+	if cs, err := c.ListContainers(ctx, filter); err == nil {
+		for _, ct := range cs {
+			left = append(left, "container "+firstName(ct.Names))
+			_ = c.RemoveContainer(ctx, ct.ID, true)
+		}
+	}
+	if ns, err := c.ListNetworks(ctx, filter); err == nil {
+		for _, n := range ns {
+			left = append(left, "network "+n.Name)
+			_ = c.RemoveNetwork(ctx, n.ID)
+		}
+	}
+	if vs, err := c.ListVolumes(ctx, filter); err == nil {
+		for _, v := range vs {
+			left = append(left, "volume "+v.Name)
+			_ = c.RemoveVolume(ctx, v.Name, true)
+		}
+	}
+	return left
+}
+
+// openReal opens a backend on the real daemon in the run's namespace, with
+// app "demo" in the store and its network created; cleanup destroys the app
+// and closes the backend.
+func openReal(t *testing.T) (*Backend, *store.Store) {
+	t.Helper()
+	st := store.New()
+	if _, err := st.CreateApp(flaps.App{Name: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Host: itHost, Prefix: "mfit-" + strings.TrimPrefix(itNamespace, "itest-") + "-", Namespace: itNamespace, Platform: "linux/amd64"}
+	b, err := Open(t.Context(), cfg, st, nil, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if err := b.CreateApp(t.Context(), flaps.App{Name: "demo"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := b.DestroyApp(context.Background(), "demo"); err != nil {
+			t.Errorf("DestroyApp: %v", err)
+		}
+		_ = b.Close()
+	})
+	return b, st
+}
+
+func execOK(t *testing.T, b *Backend, id string, cmd ...string) flaps.ExecResponse {
+	t.Helper()
+	res, err := b.Exec(t.Context(), "demo", id, flaps.MachineExecRequest{Command: cmd})
+	if err != nil {
+		t.Fatalf("exec %v: %v", cmd, err)
+	}
+	return res
+}
+
+func TestIntegrationMachineLifecycle(t *testing.T) {
+	b, st := openReal(t)
+	ctx := t.Context()
+	if _, _, err := st.SetSecret("demo", "SECRET_TOKEN", "t0k3n", "now"); err != nil {
+		t.Fatal(err)
+	}
+	vol := flaps.Volume{ID: "vol_it1"}
+	if _, err := st.CreateVolume("demo", vol); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateVolume(ctx, "demo", vol); err != nil {
+		t.Fatalf("CreateVolume: %v", err)
+	}
+	conf := base64.StdEncoding.EncodeToString([]byte("answer = 42\n"))
+	newMachine(t, st, "m1", `{
+	  "image": "`+itImage+`",
+	  "env": {"GREETING": "hello"},
+	  "guest": {"cpus": 1, "memory_mb": 128},
+	  "mounts": [{"volume": "vol_it1", "path": "/data"}],
+	  "files": [{"guest_path": "/etc/app/app.toml", "raw_value": "`+conf+`"}],
+	  "stop_config": {"signal": "SIGTERM", "timeout": "5s"}
+	}`, flaps.StateCreating)
+
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+
+	if got := execOK(t, b, "m1", "/machine", "cat", "/etc/app/app.toml"); got.Stdout != "answer = 42\n" {
+		t.Fatalf("file = %q", got.Stdout)
+	}
+	if got := execOK(t, b, "m1", "/machine", "env", "SECRET_TOKEN"); got.Stdout != "t0k3n\n" {
+		t.Fatalf("secret env = %q", got.Stdout)
+	}
+	if got := execOK(t, b, "m1", "/machine", "env", "FLY_MACHINE_ID"); got.Stdout != "m1\n" {
+		t.Fatalf("FLY_MACHINE_ID = %q", got.Stdout)
+	}
+	if got := execOK(t, b, "m1", "/machine", "stderr", "oops"); got.Stderr != "oops\n" || got.Stdout != "" {
+		t.Fatalf("stderr exec = %+v", got)
+	}
+	if got := execOK(t, b, "m1", "/machine", "exit", "3"); got.ExitCode != 3 {
+		t.Fatalf("exit code = %d, want 3", got.ExitCode)
+	}
+	execOK(t, b, "m1", "/machine", "write", "/data/kept", "persisted")
+
+	procs, err := b.Ps(ctx, "demo", "m1")
+	if err != nil || len(procs) == 0 || !strings.Contains(procs[0].Command, "/machine") || procs[0].PID == 0 {
+		t.Fatalf("Ps = %+v, %v", procs, err)
+	}
+	if err := b.Signal(ctx, "demo", "m1", "SIGUSR1"); err != nil {
+		t.Fatalf("Signal: %v", err)
+	}
+
+	setState(t, st, "m1", flaps.StateStopping)
+	b.Stop("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStopped)
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Start("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+
+	setState(t, st, "m1", flaps.StateSuspending)
+	b.Suspend("demo", "m1")
+	waitState(t, st, "m1", flaps.StateSuspended)
+	if in, err := b.client.InspectContainer(ctx, b.containerName("demo", "m1")); err != nil || !in.State.Paused {
+		t.Fatalf("suspended container = %+v, %v", in.State, err)
+	}
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Start("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+
+	setState(t, st, "m1", flaps.StateRestarting)
+	b.Restart("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+
+	// update: a new container with the new env, on the same volume.
+	if _, err := st.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.Config.Env["GREETING"] = "updated"
+		m.State = flaps.StateReplacing
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Update("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	if got := execOK(t, b, "m1", "/machine", "env", "GREETING"); got.Stdout != "updated\n" {
+		t.Fatalf("GREETING after update = %q", got.Stdout)
+	}
+	if got := execOK(t, b, "m1", "/machine", "cat", "/data/kept"); got.Stdout != "persisted" {
+		t.Fatalf("volume data after update = %q", got.Stdout)
+	}
+
+	setState(t, st, "m1", flaps.StateDestroying)
+	b.Destroy("demo", "m1")
+	deadline := time.Now().Add(time.Minute)
+	for {
+		if _, err := st.GetMachine("demo", "m1"); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("destroy did not reap the machine")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if _, err := b.client.InspectContainer(ctx, b.containerName("demo", "m1")); !IsNotFound(err) {
+		t.Fatalf("container after destroy: %v", err)
+	}
+	if err := b.DestroyVolume(ctx, "demo", vol); err != nil {
+		t.Fatalf("DestroyVolume: %v", err)
+	}
+}
+
+// TestIntegrationExitsAndFailures: the daemon's events settle machines whose
+// process ends on its own; an image that cannot be pulled fails the machine.
+func TestIntegrationExitsAndFailures(t *testing.T) {
+	b, st := openReal(t)
+	newMachine(t, st, "crash", `{"image": "`+itImage+`", "env": {"CRASH_AFTER": "1s", "CRASH_CODE": "3"}}`, flaps.StateCreating)
+	newMachine(t, st, "done", `{"image": "`+itImage+`", "env": {"CRASH_AFTER": "1s", "CRASH_CODE": "0"}}`, flaps.StateCreating)
+	// localhost:1 refuses at once: a failed pull without downloading anything.
+	newMachine(t, st, "nopull", `{"image": "localhost:1/mudflaps-itest/missing:1"}`, flaps.StateCreating)
+	for _, id := range []string{"crash", "done", "nopull"} {
+		b.Create("demo", id)
+	}
+	waitState(t, st, "nopull", flaps.StateFailed)
+	if m := waitState(t, st, "crash", flaps.StateFailed); m.Events[0].Type != flaps.EventExit {
+		t.Fatalf("crash events = %+v", m.Events)
+	}
+	if m := waitState(t, st, "done", flaps.StateStopped); m.Events[0].Type != flaps.EventExit {
+		t.Fatalf("done events = %+v", m.Events)
+	}
+}
+
+// TestIntegrationLeftovers: resources of the namespace stop the next Open,
+// and Clean removes them.
+func TestIntegrationLeftovers(t *testing.T) {
+	ctx := t.Context()
+	client, err := NewClient(itHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Negotiate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	ns := itNamespace + "-left"
+	if _, err := client.CreateNetwork(ctx, "mfit-left-"+strings.TrimPrefix(itNamespace, "itest-"), map[string]string{LabelNamespace: ns}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Host: itHost, Prefix: "mfit-", Namespace: ns, Platform: "linux/amd64"}
+	if _, err := Open(ctx, cfg, store.New(), nil, nil); err == nil {
+		t.Fatal("Open succeeded over a leftover network")
+	}
+	cfg.Clean = true
+	b, err := Open(ctx, cfg, store.New(), nil, nil)
+	if err != nil {
+		t.Fatalf("Open with Clean: %v", err)
+	}
+	_ = b.Close()
+	if nets, _ := client.ListNetworks(ctx, []string{LabelNamespace + "=" + ns}); len(nets) != 0 {
+		t.Fatalf("Clean left %+v", nets)
+	}
+}

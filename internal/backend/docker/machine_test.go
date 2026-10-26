@@ -30,10 +30,14 @@ func newMachine(t *testing.T, st *store.Store, id string, cfg string, state flap
 	return m
 }
 
+// settleTimeout bounds how long waitState waits; a real daemon needs longer
+// than the fake (see integration_test.go).
+var settleTimeout = 5 * time.Second
+
 // waitState waits for the backend to settle the machine in want.
 func waitState(t *testing.T, st *store.Store, id string, want flaps.MachineState) flaps.Machine {
 	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
+	deadline := time.Now().Add(settleTimeout)
 	for {
 		m, err := st.GetMachine("demo", id)
 		if err == nil && m.State == want {

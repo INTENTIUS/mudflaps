@@ -7,7 +7,7 @@ IMAGE    := ghcr.io/intentius/mudflaps
 VERSION  := $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 LDFLAGS  := -s -w -X main.version=$(VERSION)
 
-.PHONY: build test race lint cover docker run tidy fmt docs-build docs-serve release
+.PHONY: build test race test-docker lint cover docker run tidy fmt docs-build docs-serve release
 
 build:
 	go build -ldflags "$(LDFLAGS)" -o $(BINARY) ./cmd/mudflaps
@@ -17,6 +17,10 @@ test:
 
 race:
 	go test -race $(PKG)
+
+# Integration tests of the docker backend against the local Docker daemon.
+test-docker:
+	go test -tags docker -count=1 -run Integration ./internal/backend/docker/
 
 lint:
 	golangci-lint run $(PKG)
