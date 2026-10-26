@@ -65,6 +65,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   order.
 - `GET /v1/apps` requires `org_slug`, as in the spec, and lists only that
   organization's apps.
+- Certificates are created at `POST /v1/apps/{app}/certificates/acme`, which
+  answers `201`, as on Fly; `POST /v1/apps/{app}/certificates` now answers
+  `404` like the real router instead of creating one (#69).
 
 ### Fixed
 

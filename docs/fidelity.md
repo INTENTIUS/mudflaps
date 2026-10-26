@@ -212,6 +212,18 @@ after 30 minutes). The machine list's filters (`state`, `region`,
 lists (`/v1/orgs/{org}/machines`, `/v1/orgs/{org}/volumes`) still answer a
 bare array where the spec has an object with `next_cursor`.
 
+## Certificates
+
+Certificates are created where Fly creates them, `POST .../certificates/acme`
+with `{hostname}`, which answers `201` with a pending ACME certificate. A
+`POST` on the bare `.../certificates` collection answers `404`, as the real
+router does. mudflaps models the certificate's shape, not issuance: it stays
+`pending` and unconfigured, and the detail carries only `hostname`,
+`configured`, `acme_requested` and `status`. Requesting a hostname that already
+has a certificate replaces it rather than answering `422`. Custom certificates
+(`.../certificates/custom`) and the per-hostname `acme`, `custom` and `check`
+routes are not implemented.
+
 ## Errors
 
 Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A

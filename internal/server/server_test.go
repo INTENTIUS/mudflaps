@@ -1065,9 +1065,9 @@ func TestCertificates(t *testing.T) {
 		t.Fatalf("create app = %d %s", code, body)
 	}
 	// create
-	code, body := h.do(http.MethodPost, "/v1/apps/demo/certificates", flaps.CreateCertificateRequest{Hostname: "example.com"}, nil)
-	if code != http.StatusOK {
-		t.Fatalf("create cert = %d %s", code, body)
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/certificates/acme", flaps.CreateCertificateRequest{Hostname: "example.com"}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create cert = %d %s, want 201", code, body)
 	}
 	var cert flaps.CertificateDetailResponse
 	h.mustJSON(body, &cert)

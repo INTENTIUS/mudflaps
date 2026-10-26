@@ -70,7 +70,7 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/ip_assignments",
 	"DELETE /v1/apps/{app}/ip_assignments/{ip}",
 	"GET /v1/apps/{app}/certificates",
-	"POST /v1/apps/{app}/certificates",
+	"POST /v1/apps/{app}/certificates/acme",
 	"GET /v1/apps/{app}/certificates/{hostname}",
 	"DELETE /v1/apps/{app}/certificates/{hostname}",
 	"POST /v1/apps/{app}/machines/{id}/signal",
@@ -237,7 +237,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("DELETE /v1/apps/{app}/ip_assignments/{ip}", s.deleteIP)
 
 	mux.HandleFunc("GET /v1/apps/{app}/certificates", s.listCertificates)
-	mux.HandleFunc("POST /v1/apps/{app}/certificates", s.createCertificate)
+	mux.HandleFunc("POST /v1/apps/{app}/certificates/acme", s.createAcmeCertificate)
+	// Real flaps has no POST on the bare collection and answers it with its
+	// router's 404 (not a 405), so a client posting there fails here too.
+	mux.HandleFunc("POST /v1/apps/{app}/certificates", http.NotFound)
 	mux.HandleFunc("GET /v1/apps/{app}/certificates/{hostname}", s.getCertificate)
 	mux.HandleFunc("DELETE /v1/apps/{app}/certificates/{hostname}", s.deleteCertificate)
 

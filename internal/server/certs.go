@@ -41,7 +41,9 @@ func (s *Server) listCertificates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, flaps.ListCertificatesResponse{Certificates: summaries, NextCursor: next, TotalCount: len(matching)})
 }
 
-func (s *Server) createCertificate(w http.ResponseWriter, r *http.Request) {
+// createAcmeCertificate handles POST .../certificates/acme: request an ACME
+// certificate for a hostname. It answers 201 with the pending certificate.
+func (s *Server) createAcmeCertificate(w http.ResponseWriter, r *http.Request) {
 	app := r.PathValue("app")
 	if _, err := s.store.GetApp(app); errors.Is(err, store.ErrAppNotFound) {
 		s.writeError(w, http.StatusNotFound, "app not found")
@@ -66,7 +68,7 @@ func (s *Server) createCertificate(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, created)
+	writeJSON(w, http.StatusCreated, created)
 }
 
 func (s *Server) getCertificate(w http.ResponseWriter, r *http.Request) {

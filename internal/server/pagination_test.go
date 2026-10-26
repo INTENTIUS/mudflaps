@@ -13,7 +13,7 @@ import (
 // createCert creates a certificate through the API.
 func (h *harness) createCert(app, hostname string) {
 	h.t.Helper()
-	if code, body := h.do(http.MethodPost, "/v1/apps/"+app+"/certificates", flaps.CreateCertificateRequest{Hostname: hostname}, nil); code != http.StatusOK {
+	if code, body := h.do(http.MethodPost, "/v1/apps/"+app+"/certificates/acme", flaps.CreateCertificateRequest{Hostname: hostname}, nil); code != http.StatusCreated {
 		h.t.Fatalf("create certificate %s: %d %s", hostname, code, body)
 	}
 }
