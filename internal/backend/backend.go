@@ -25,6 +25,7 @@ package backend
 import (
 	"context"
 	"net/http"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 )
@@ -50,6 +51,21 @@ type Addresser interface {
 // restricted to each machine's own app.
 type APIServer interface {
 	SetAPIHandler(h http.Handler)
+}
+
+// Snapshotter is implemented by backends whose volumes hold real data. The
+// server keeps the snapshots' records and expiry in the store; the backend
+// keeps their bytes. Without it, a snapshot is a record only (the memory
+// backend).
+type Snapshotter interface {
+	// SnapshotVolume copies the volume's data, whether a machine uses it or
+	// not, into snapshot snapshotID, and returns the data's size in bytes and
+	// the stored snapshot's digest. The backend drops the copy at expiresAt
+	// (on its clock), when the app is destroyed, and when it closes.
+	SnapshotVolume(ctx context.Context, app string, v flaps.Volume, snapshotID string, expiresAt time.Time) (size int64, digest string, err error)
+	// RestoreVolume fills v, just provisioned by CreateVolume, with the data
+	// of a snapshot SnapshotVolume took for the same app.
+	RestoreVolume(ctx context.Context, app string, v flaps.Volume, snapshotID string) error
 }
 
 // Backend realizes machine lifecycle operations and the resources around them.

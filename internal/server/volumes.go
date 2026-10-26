@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/store"
@@ -97,6 +98,14 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
 		return
 	}
+	if snap, ok := s.backend.(backend.Snapshotter); ok && req.SnapshotID != nil && *req.SnapshotID != "" {
+		if err := snap.RestoreVolume(r.Context(), app, created, *req.SnapshotID); err != nil {
+			_ = s.backend.DestroyVolume(r.Context(), app, created)
+			_, _ = s.store.DeleteVolume(app, created.ID)
+			s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, created)
 }
 
@@ -175,7 +184,8 @@ func (s *Server) listVolumeSnapshots(w http.ResponseWriter, r *http.Request) {
 
 // createVolumeSnapshot handles POST .../volumes/{vol}/snapshots: take a
 // snapshot now, kept for the volume's snapshot_retention days. It answers 200
-// with no body, as the spec does.
+// with no body, as the spec does. A backend.Snapshotter copies the data and
+// gives the size and digest; otherwise the snapshot is a record only.
 func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 	app, vol := r.PathValue("app"), r.PathValue("vol")
 	v, err := s.store.GetVolume(app, vol)
@@ -184,6 +194,7 @@ func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.clk.Now()
 	days := v.SnapshotRetention
+	expiresAt := now.Add(time.Duration(days) * 24 * time.Hour)
 	snap := flaps.VolumeSnapshot{
 		ID:            id.Snapshot(),
 		VolumeSize:    v.SizeGb,
@@ -192,7 +203,15 @@ func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 		Status:        "created",
 		RetentionDays: &days,
 	}
-	err = s.store.CreateSnapshot(app, vol, snap, now.Add(time.Duration(days)*24*time.Hour))
+	if b, ok := s.backend.(backend.Snapshotter); ok {
+		size, digest, err := b.SnapshotVolume(r.Context(), app, v, snap.ID, expiresAt)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+			return
+		}
+		snap.Size, snap.Digest = int(size), digest
+	}
+	err = s.store.CreateSnapshot(app, vol, snap, expiresAt)
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
