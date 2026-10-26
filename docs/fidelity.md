@@ -131,6 +131,20 @@ the same name, or with no name at all, answers `201` with the app the first
 request created. The same key with a different name is rejected (`422`).
 Once that app is deleted the key no longer answers for it.
 
+## Errors
+
+Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A
+`status` member appears only when the failure is classified with one of the
+spec's status words (`unknown`, `insufficient_capacity`,
+`volume_placement_capacity`, `name_taken`); it is never the HTTP code. Today
+mudflaps classifies one failure: creating an app whose name is taken answers
+`422` with `"status": "name_taken"` and the message `Name has already been
+taken`, which older clients match on.
+
+The spec documents only `200` and `400` for `/wait`; mudflaps answers a timeout
+with `408`, as the real service does in practice. Unknown apps, machines and
+other resources answer `404`, which the spec leaves implicit.
+
 ## What mudflaps does not do
 
 mudflaps is an API emulator, not a virtualization platform. It does not:

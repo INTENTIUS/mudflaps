@@ -456,10 +456,27 @@ type ProcessStat struct {
 	Stime         int            `json:"stime"`
 }
 
-// ErrorResponse is the JSON body mudflaps returns for any non-2xx status. Fly's
-// flaps errors carry an "error" message; mudflaps adds a machine-readable
-// status for convenience.
+// ErrorStatus is the machine-readable classification some flaps errors carry
+// in their `status` member: a word from the spec's main.statusCode enum, never
+// the HTTP status code. Most errors carry none.
+type ErrorStatus string
+
+// The ErrorStatus values the Machines API defines.
+const (
+	ErrorStatusUnknown                 ErrorStatus = "unknown"
+	ErrorStatusInsufficientCapacity    ErrorStatus = "insufficient_capacity"
+	ErrorStatusVolumePlacementCapacity ErrorStatus = "volume_placement_capacity"
+	ErrorStatusNameTaken               ErrorStatus = "name_taken"
+)
+
+// NameTakenMessage is the error text flaps sends with ErrorStatusNameTaken;
+// older clients match on it.
+const NameTakenMessage = "Name has already been taken"
+
+// ErrorResponse is the JSON body mudflaps returns for any non-2xx status, as
+// flaps does: an "error" message and, only for a classified failure, a status
+// word.
 type ErrorResponse struct {
-	Error  string `json:"error"`
-	Status int    `json:"status,omitempty"`
+	Error  string      `json:"error"`
+	Status ErrorStatus `json:"status,omitempty"`
 }

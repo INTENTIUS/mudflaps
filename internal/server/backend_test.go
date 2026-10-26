@@ -240,7 +240,7 @@ func TestServerDrivesBackend(t *testing.T) {
 	mustStatus(http.StatusBadRequest, http.MethodPost, base+"/exec", flaps.MachineExecRequest{}, nil)
 	mustStatus(http.StatusNotFound, http.MethodGet, "/v1/apps/demo/machines/nope/ps", nil, nil)
 	mustStatus(http.StatusNotFound, http.MethodDelete, "/v1/apps/demo/volumes/vol_nope", nil, nil)
-	mustStatus(http.StatusConflict, http.MethodPost, "/v1/apps", flaps.CreateAppRequest{AppName: "demo", OrgSlug: "personal"}, nil)
+	mustStatus(http.StatusUnprocessableEntity, http.MethodPost, "/v1/apps", flaps.CreateAppRequest{AppName: "demo", OrgSlug: "personal"}, nil)
 	mustStatus(http.StatusNotFound, http.MethodDelete, "/v1/apps/nope", nil, nil)
 	if after := rec.log(); len(after) != before {
 		t.Fatalf("rejected requests reached the backend: %v", after[before:])

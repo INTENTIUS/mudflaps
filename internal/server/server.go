@@ -298,7 +298,9 @@ func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	case errors.Is(err, store.ErrAppExists):
-		s.writeError(w, http.StatusConflict, "app already exists")
+		// App names are global on Fly: a taken name is a validation failure
+		// classified as name_taken, with the message older clients match on.
+		s.writeErrorStatus(w, http.StatusUnprocessableEntity, flaps.ErrorStatusNameTaken, flaps.NameTakenMessage)
 		return
 	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, err.Error())
@@ -930,8 +932,15 @@ func (s *Server) handleLookupError(w http.ResponseWriter, err error) bool {
 	return true
 }
 
-func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, flaps.ErrorResponse{Error: msg, Status: status})
+// writeError writes an unclassified error: a message without a status word.
+func (s *Server) writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, flaps.ErrorResponse{Error: msg})
+}
+
+// writeErrorStatus writes an error classified with one of the spec's status
+// words.
+func (s *Server) writeErrorStatus(w http.ResponseWriter, code int, status flaps.ErrorStatus, msg string) {
+	writeJSON(w, code, flaps.ErrorResponse{Error: msg, Status: status})
 }
 
 func leaseKey(app, machineID string) string { return app + "/" + machineID }
@@ -986,10 +995,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		// the endpoints that accept optional bodies.
 		return true
 	}
-	writeJSON(w, http.StatusBadRequest, flaps.ErrorResponse{
-		Error:  "invalid JSON body: " + err.Error(),
-		Status: http.StatusBadRequest,
-	})
+	writeJSON(w, http.StatusBadRequest, flaps.ErrorResponse{Error: "invalid JSON body: " + err.Error()})
 	return false
 }
 

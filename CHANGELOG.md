@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Error bodies follow the spec: `{"error": "..."}`, with a `status` word only
+  for a classified failure instead of the HTTP code as a number (which
+  clients such as fly-go, reading `status` as a string, could not decode).
+  Creating an app whose name is taken answers `422` with
+  `"status": "name_taken"` and `Name has already been taken` (was `409`).
 - `POST /v1/apps` takes the spec's body: `name` (with `app_name` still accepted
   as an alias), `network` (kept on the app, `default` when omitted) and
   `enable_subdomains` (accepted, not modeled). An `idempotency_key` makes a
