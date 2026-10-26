@@ -143,6 +143,18 @@ The spec gives the create response as `{id, created_at}`; mudflaps answers with
 the whole App, which carries the `id` and is what fly-go decodes it into.
 `created_at` is not modeled.
 
+## Secrets
+
+Secrets are apply-only: mudflaps keeps a digest, never the value, so no read
+returns one (`show_secrets` is not modeled). Every change bumps the app's
+secrets version. `POST .../secrets/{name}` answers `201`. `POST .../secrets`
+takes `{"values": {name: value}}`, where a `null` value deletes that secret, and
+applies the whole batch atomically under a single new version; an invalid batch
+(no values, an empty name) changes nothing. Its answer lists every secret of the
+app after the change; the spec does not say whether real Fly lists all of them
+or only the ones the batch touched. The deprecated `Version` member the spec
+still shows next to `version` is not sent.
+
 ## Errors
 
 Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A

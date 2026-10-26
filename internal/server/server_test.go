@@ -986,8 +986,8 @@ func TestSecretsApplyOnly(t *testing.T) {
 	// set
 	code, body := h.do(http.MethodPost, "/v1/apps/demo/secrets/DATABASE_URL",
 		flaps.SetAppSecretRequest{Value: "postgres://secret"}, nil)
-	if code != http.StatusOK {
-		t.Fatalf("set secret = %d %s", code, body)
+	if code != http.StatusCreated {
+		t.Fatalf("set secret = %d %s, want 201", code, body)
 	}
 	var setResp flaps.SetAppSecretResp
 	h.mustJSON(body, &setResp)

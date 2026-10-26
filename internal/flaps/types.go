@@ -357,6 +357,19 @@ type SetAppSecretResp struct {
 	Version uint64 `json:"version"`
 }
 
+// UpdateAppSecretsRequest is the body of POST .../secrets: secrets to set by
+// name, where a null value deletes that secret.
+type UpdateAppSecretsRequest struct {
+	Values map[string]*string `json:"values"`
+}
+
+// UpdateAppSecretsResp is the POST .../secrets response: the app's secrets
+// after the change (metadata only) and the single new secrets version.
+type UpdateAppSecretsResp struct {
+	Secrets []AppSecret `json:"secrets"`
+	Version uint64      `json:"version"`
+}
+
 // DeleteAppSecretResp is the DELETE .../secrets/{name} response.
 type DeleteAppSecretResp struct {
 	Version uint64 `json:"version"`

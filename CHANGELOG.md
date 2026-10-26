@@ -15,6 +15,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is the `memory` backend: the default, with unchanged behavior. Select a
   backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
   startup. `/_mudflaps/health` reports the running backend.
+- `POST /v1/apps/{app}/secrets` sets and deletes secrets in bulk
+  (`{"values": {name: value}}`, `null` deletes), atomically and under a single
+  new secrets version.
 
 ### Changed
 
@@ -35,6 +38,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `services[].autostop` answers like real Fly: `"off"` and `"stop"` read back
   as the legacy booleans `false` and `true`, as the Machines API still does for
   older clients; `"suspend"` and booleans read back unchanged.
+- `POST /v1/apps/{app}/secrets/{name}` answers `201`, as in the spec (was
+  `200`).
 
 ### Fixed
 

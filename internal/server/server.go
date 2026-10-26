@@ -61,6 +61,7 @@ var implementedPaths = []string{
 	"PUT /v1/apps/{app}/volumes/{vol}",
 	"DELETE /v1/apps/{app}/volumes/{vol}",
 	"GET /v1/apps/{app}/secrets",
+	"POST /v1/apps/{app}/secrets",
 	"GET /v1/apps/{app}/secrets/{name}",
 	"POST /v1/apps/{app}/secrets/{name}",
 	"DELETE /v1/apps/{app}/secrets/{name}",
@@ -224,6 +225,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("DELETE /v1/apps/{app}/volumes/{vol}", s.deleteVolume)
 
 	mux.HandleFunc("GET /v1/apps/{app}/secrets", s.listSecrets)
+	mux.HandleFunc("POST /v1/apps/{app}/secrets", s.updateSecrets)
 	mux.HandleFunc("GET /v1/apps/{app}/secrets/{name}", s.getSecret)
 	mux.HandleFunc("POST /v1/apps/{app}/secrets/{name}", s.setSecret)
 	mux.HandleFunc("DELETE /v1/apps/{app}/secrets/{name}", s.deleteSecret)

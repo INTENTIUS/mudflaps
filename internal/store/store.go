@@ -506,6 +506,37 @@ func (s *Store) ListSecrets(app string) ([]flaps.AppSecret, error) {
 	return out, nil
 }
 
+// UpdateSecrets applies a batch atomically under one version bump: each name
+// maps to the digest to store, or to nil to delete that secret (deleting one
+// that does not exist is a no-op). It returns every secret's metadata after the
+// change and the new version.
+func (s *Store) UpdateSecrets(app string, digests map[string]*string, now string) ([]flaps.AppSecret, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.apps[app]
+	if !ok {
+		return nil, 0, ErrAppNotFound
+	}
+	for name, digest := range digests {
+		if digest == nil {
+			delete(e.secrets, name)
+			continue
+		}
+		created := now
+		if existing, ok := e.secrets[name]; ok && existing.CreatedAt != nil {
+			created = *existing.CreatedAt
+		}
+		updated := now
+		e.secrets[name] = &flaps.AppSecret{Name: name, Digest: *digest, CreatedAt: &created, UpdatedAt: &updated}
+	}
+	e.secretsVer++
+	out := make([]flaps.AppSecret, 0, len(e.secrets))
+	for _, sec := range e.secrets {
+		out = append(out, *cloneSecret(sec))
+	}
+	return out, e.secretsVer, nil
+}
+
 // DeleteSecret removes a secret and bumps the version, returning the new version.
 func (s *Store) DeleteSecret(app, name string) (uint64, error) {
 	s.mu.Lock()
