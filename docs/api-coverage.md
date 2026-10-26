@@ -41,6 +41,8 @@ rather than a misleading success.
 | GET | `/v1/apps/{app}/volumes` | List volumes (pages with `limit`; cursor in `fly-next-cursor`). |
 | POST | `/v1/apps/{app}/volumes` | Create a volume. |
 | GET | `/v1/apps/{app}/volumes/{vol}` | Get a volume. |
+| GET | `/v1/apps/{app}/volumes/{vol}/snapshots` | List a volume's live snapshots, oldest first. |
+| POST | `/v1/apps/{app}/volumes/{vol}/snapshots` | Take a snapshot (expires after `snapshot_retention` days). |
 | PUT | `/v1/apps/{app}/volumes/{vol}/extend` | Grow a volume (never shrink); answers `{needs_restart, volume}`. |
 | PUT | `/v1/apps/{app}/volumes/{vol}` | Update a volume. |
 | DELETE | `/v1/apps/{app}/volumes/{vol}` | Delete a volume. |

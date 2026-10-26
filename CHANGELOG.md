@@ -30,6 +30,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pages with `limit`/`cursor` (`next_cursor`, `total_apps`); the machine and
   volume lists page with `limit` and return the cursor in the
   `fly-next-cursor` header.
+- Volume snapshots: `GET`/`POST /v1/apps/{app}/volumes/{vol}/snapshots` list
+  and take snapshots, which expire after the volume's `snapshot_retention`
+  days on the injected clock; `snapshot_id` at volume creation restores from
+  one.
 
 ### Changed
 

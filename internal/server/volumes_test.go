@@ -180,3 +180,79 @@ func TestExtendVolume(t *testing.T) {
 		t.Fatalf("extend attached volume = %+v, want 20 GB with needs_restart", res)
 	}
 }
+
+func (h *harness) snapshot(app, volID string) {
+	h.t.Helper()
+	code, body := h.do(http.MethodPost, "/v1/apps/"+app+"/volumes/"+volID+"/snapshots", nil, nil)
+	if code != http.StatusOK || len(body) != 0 {
+		h.t.Fatalf("create snapshot = %d %q, want 200 with no body", code, body)
+	}
+}
+
+func (h *harness) snapshots(app, volID string) []flaps.VolumeSnapshot {
+	h.t.Helper()
+	code, body := h.do(http.MethodGet, "/v1/apps/"+app+"/volumes/"+volID+"/snapshots", nil, nil)
+	if code != http.StatusOK {
+		h.t.Fatalf("list snapshots = %d %s", code, body)
+	}
+	var out []flaps.VolumeSnapshot
+	h.mustJSON(body, &out)
+	return out
+}
+
+// TestVolumeSnapshots: snapshots are listed oldest first, expire after the
+// volume's snapshot_retention days on the clock, and can seed a new volume.
+func TestVolumeSnapshots(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	short := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data", SizeGb: intPtr(3)})            // 5 days
+	long := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "keep", SnapshotRetention: intPtr(10)}) // 10 days
+
+	if got := h.snapshots("demo", short.ID); len(got) != 0 {
+		t.Fatalf("new volume has snapshots: %+v", got)
+	}
+	h.snapshot("demo", short.ID)
+	h.clk.Advance(time.Hour)
+	h.snapshot("demo", short.ID)
+	h.snapshot("demo", long.ID)
+
+	snaps := h.snapshots("demo", short.ID)
+	if len(snaps) != 2 || snaps[0].CreatedAt >= snaps[1].CreatedAt {
+		t.Fatalf("snapshots = %+v, want two, oldest first", snaps)
+	}
+	if s := snaps[0]; s.ID == "" || s.Status != "created" || s.VolumeSize != 3 || s.RetentionDays == nil || *s.RetentionDays != flaps.DefaultSnapshotRetention {
+		t.Fatalf("snapshot = %+v, want status created, volume_size 3, retention 5", s)
+	}
+
+	// A new volume from a snapshot is at least the snapshot's volume size.
+	restored := h.createVolume("demo", map[string]any{"name": "restored", "snapshot_id": snaps[0].ID})
+	if restored.SizeGb != 3 {
+		t.Fatalf("restored volume size = %d, want 3", restored.SizeGb)
+	}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/volumes", map[string]any{"name": "x", "snapshot_id": "vs_nope"}, nil); code != http.StatusNotFound {
+		t.Fatalf("restore from a missing snapshot = %d %s, want 404", code, body)
+	}
+
+	// Retention: after 5 days (and a bit) the short volume's snapshots are
+	// gone and can no longer seed a volume; the 10-day ones remain.
+	h.clk.Advance(5 * 24 * time.Hour)
+	if got := h.snapshots("demo", short.ID); len(got) != 0 {
+		t.Fatalf("snapshots past retention = %+v, want none", got)
+	}
+	if code, _ := h.do(http.MethodPost, "/v1/apps/demo/volumes", map[string]any{"name": "x", "snapshot_id": snaps[0].ID}, nil); code != http.StatusNotFound {
+		t.Fatalf("restore from an expired snapshot = %d, want 404", code)
+	}
+	if got := h.snapshots("demo", long.ID); len(got) != 1 {
+		t.Fatalf("10-day snapshots after 5 days = %+v, want one", got)
+	}
+	h.clk.Advance(5 * 24 * time.Hour)
+	if got := h.snapshots("demo", long.ID); len(got) != 0 {
+		t.Fatalf("10-day snapshots after 10 days = %+v, want none", got)
+	}
+
+	if code, _ := h.do(http.MethodPost, "/v1/apps/demo/volumes/vol_nope/snapshots", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("snapshot a missing volume = %d, want 404", code)
+	}
+}

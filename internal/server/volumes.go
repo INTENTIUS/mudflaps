@@ -50,6 +50,16 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 	if req.SizeGb != nil {
 		size = *req.SizeGb
 	}
+	if req.SnapshotID != nil && *req.SnapshotID != "" {
+		// Restoring from a snapshot: the volume is at least as large as the
+		// one the snapshot was taken from.
+		snap, err := s.store.GetSnapshot(app, *req.SnapshotID, s.clk.Now())
+		if err != nil {
+			s.writeError(w, http.StatusNotFound, "snapshot not found")
+			return
+		}
+		size = max(size, snap.VolumeSize)
+	}
 	retention := flaps.DefaultSnapshotRetention
 	if req.SnapshotRetention != nil {
 		retention = *req.SnapshotRetention
@@ -144,6 +154,42 @@ func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, flaps.ExtendVolumeResponse{Volume: updated, NeedsRestart: updated.AttachedMachine != nil})
+}
+
+// listVolumeSnapshots handles GET .../volumes/{vol}/snapshots: the volume's
+// snapshots that have not expired, oldest first.
+func (s *Server) listVolumeSnapshots(w http.ResponseWriter, r *http.Request) {
+	snaps, err := s.store.ListSnapshots(r.PathValue("app"), r.PathValue("vol"), s.clk.Now())
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, snaps)
+}
+
+// createVolumeSnapshot handles POST .../volumes/{vol}/snapshots: take a
+// snapshot now, kept for the volume's snapshot_retention days. It answers 200
+// with no body, as the spec does.
+func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
+	app, vol := r.PathValue("app"), r.PathValue("vol")
+	v, err := s.store.GetVolume(app, vol)
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	now := s.clk.Now()
+	days := v.SnapshotRetention
+	snap := flaps.VolumeSnapshot{
+		ID:            id.Snapshot(),
+		VolumeSize:    v.SizeGb,
+		Digest:        id.Nonce(),
+		CreatedAt:     now.UTC().Format(time.RFC3339Nano),
+		Status:        "created",
+		RetentionDays: &days,
+	}
+	err = s.store.CreateSnapshot(app, vol, snap, now.Add(time.Duration(days)*24*time.Hour))
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	w.WriteHeader(http.StatusOK)
 }
 
 // errVolumeNotLarger rejects an extend that would not grow the volume.

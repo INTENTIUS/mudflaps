@@ -171,6 +171,16 @@ of the app uses, and `require_unique_zone: false` takes the first zone. Zones
 never run out, so the capacity errors real placement can hit are not modeled.
 Values are not range-checked.
 
+Snapshots: `POST .../volumes/{vol}/snapshots` takes one now (`200`, no body)
+and `GET` lists the volume's snapshots oldest first, each with
+`retention_days` from the volume's `snapshot_retention`. A snapshot expires
+that many days after it was taken, on the injected clock, and disappears from
+the list. `snapshot_id` at volume creation restores from a live snapshot of
+the app (also after its volume was deleted): the new volume is at least the
+snapshot's `volume_size`; an unknown or expired snapshot is a `404`. No data is
+modeled, so `size` is `0` and the digest is random; `volume_size` is taken to
+be in GB. `auto_backup_enabled` does not take daily snapshots.
+
 `PUT .../extend` with `{size_gb}` grows a volume and answers
 `{needs_restart, volume}`; a size that is not larger than the current one is a
 `400`. `needs_restart` is `true` when the volume is attached to a machine —

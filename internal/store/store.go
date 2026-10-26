@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
@@ -16,13 +17,14 @@ import (
 
 // Sentinel errors returned by the store.
 var (
-	ErrAppNotFound     = errors.New("app not found")
-	ErrAppExists       = errors.New("app already exists")
-	ErrMachineNotFound = errors.New("machine not found")
-	ErrVolumeNotFound  = errors.New("volume not found")
-	ErrSecretNotFound  = errors.New("secret not found")
-	ErrIPNotFound      = errors.New("ip assignment not found")
-	ErrCertNotFound    = errors.New("certificate not found")
+	ErrAppNotFound      = errors.New("app not found")
+	ErrAppExists        = errors.New("app already exists")
+	ErrMachineNotFound  = errors.New("machine not found")
+	ErrVolumeNotFound   = errors.New("volume not found")
+	ErrSecretNotFound   = errors.New("secret not found")
+	ErrIPNotFound       = errors.New("ip assignment not found")
+	ErrCertNotFound     = errors.New("certificate not found")
+	ErrSnapshotNotFound = errors.New("snapshot not found")
 	// ErrIdempotencyMismatch means an idempotency key already created an app
 	// with a different name.
 	ErrIdempotencyMismatch = errors.New("idempotency key was used to create a different app")
@@ -49,6 +51,16 @@ type appEntry struct {
 	secretsVer uint64
 	ips        map[string]*flaps.IPAssignment
 	certs      map[string]*flaps.CertificateDetailResponse
+	// snapshots outlive their volume until they expire.
+	snapshots map[string]*storedSnapshot
+}
+
+// storedSnapshot is a snapshot with the volume it was taken from and the
+// moment it expires.
+type storedSnapshot struct {
+	snap      flaps.VolumeSnapshot
+	volumeID  string
+	expiresAt time.Time
 }
 
 // New returns an empty store.
@@ -86,12 +98,13 @@ func (s *Store) CreateAppIdempotent(app flaps.App, key string) (_ flaps.App, cre
 	}
 	s.identify(&app)
 	e := &appEntry{
-		app:      app,
-		machines: make(map[string]*flaps.Machine),
-		volumes:  make(map[string]*flaps.Volume),
-		secrets:  make(map[string]*flaps.AppSecret),
-		ips:      make(map[string]*flaps.IPAssignment),
-		certs:    make(map[string]*flaps.CertificateDetailResponse),
+		app:       app,
+		machines:  make(map[string]*flaps.Machine),
+		volumes:   make(map[string]*flaps.Volume),
+		secrets:   make(map[string]*flaps.AppSecret),
+		ips:       make(map[string]*flaps.IPAssignment),
+		certs:     make(map[string]*flaps.CertificateDetailResponse),
+		snapshots: make(map[string]*storedSnapshot),
 	}
 	s.apps[app.Name] = e
 	if key != "" {
@@ -536,6 +549,84 @@ func cloneVolume(v *flaps.Volume) *flaps.Volume {
 		c.AttachedMachine = &am
 	}
 	return &c
+}
+
+// ---- volume snapshots ----
+
+// CreateSnapshot records a snapshot of a volume, kept until expiresAt.
+func (s *Store) CreateSnapshot(app, volumeID string, snap flaps.VolumeSnapshot, expiresAt time.Time) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.lookupVolume(app, volumeID); err != nil {
+		return err
+	}
+	e := s.apps[app]
+	if snap.RetentionDays != nil {
+		days := *snap.RetentionDays
+		snap.RetentionDays = &days
+	}
+	e.snapshots[snap.ID] = &storedSnapshot{snap: snap, volumeID: volumeID, expiresAt: expiresAt}
+	return nil
+}
+
+// ListSnapshots returns a volume's snapshots that have not expired by now,
+// oldest first, dropping the expired ones.
+func (s *Store) ListSnapshots(app, volumeID string, now time.Time) ([]flaps.VolumeSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.lookupVolume(app, volumeID); err != nil {
+		return nil, err
+	}
+	e := s.apps[app]
+	e.pruneSnapshots(now)
+	out := []flaps.VolumeSnapshot{}
+	for _, st := range e.snapshots {
+		if st.volumeID == volumeID {
+			out = append(out, cloneSnapshot(st.snap))
+		}
+	}
+	slices.SortFunc(out, func(a, b flaps.VolumeSnapshot) int {
+		if c := strings.Compare(a.CreatedAt, b.CreatedAt); c != 0 {
+			return c
+		}
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out, nil
+}
+
+// GetSnapshot returns one of the app's snapshots that has not expired by now,
+// even if its volume is gone.
+func (s *Store) GetSnapshot(app, snapshotID string, now time.Time) (flaps.VolumeSnapshot, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.apps[app]
+	if !ok {
+		return flaps.VolumeSnapshot{}, ErrAppNotFound
+	}
+	e.pruneSnapshots(now)
+	st, ok := e.snapshots[snapshotID]
+	if !ok {
+		return flaps.VolumeSnapshot{}, ErrSnapshotNotFound
+	}
+	return cloneSnapshot(st.snap), nil
+}
+
+// pruneSnapshots drops the snapshots that expired by now. Callers must hold
+// s.mu for writing.
+func (e *appEntry) pruneSnapshots(now time.Time) {
+	for id, st := range e.snapshots {
+		if !now.Before(st.expiresAt) {
+			delete(e.snapshots, id)
+		}
+	}
+}
+
+func cloneSnapshot(snap flaps.VolumeSnapshot) flaps.VolumeSnapshot {
+	if snap.RetentionDays != nil {
+		days := *snap.RetentionDays
+		snap.RetentionDays = &days
+	}
+	return snap
 }
 
 // ---- secrets (apply-only: the store keeps a digest, never the value) ----

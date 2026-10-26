@@ -48,6 +48,14 @@ func Volume() string {
 	return "vol_" + hex.EncodeToString(b)
 }
 
+// Snapshot returns a "vs_"-prefixed identifier, matching the shape of Fly
+// volume snapshot IDs.
+func Snapshot() string {
+	b := make([]byte, 8)
+	mustRead(b)
+	return "vs_" + hex.EncodeToString(b)
+}
+
 // Nonce returns a random hex string suitable for use as a lease nonce.
 func Nonce() string {
 	b := make([]byte, 16)

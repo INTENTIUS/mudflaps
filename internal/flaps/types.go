@@ -420,6 +420,21 @@ type CreateVolumeRequest struct {
 	// other volume of the app at all.
 	RequireUniqueZone *bool `json:"require_unique_zone"`
 	UniqueZoneAppWide *bool `json:"unique_zone_app_wide"`
+	// SnapshotID restores the new volume from one of the app's snapshots.
+	SnapshotID *string `json:"snapshot_id"`
+}
+
+// VolumeSnapshot is one snapshot of a volume (fly-go's VolumeSnapshot).
+// created_at is a string here (marshals to the same RFC3339 a time.Time
+// would).
+type VolumeSnapshot struct {
+	ID            string `json:"id"`
+	Size          int    `json:"size"`
+	VolumeSize    int    `json:"volume_size"`
+	Digest        string `json:"digest"`
+	CreatedAt     string `json:"created_at"`
+	Status        string `json:"status"`
+	RetentionDays *int   `json:"retention_days"`
 }
 
 // ExtendVolumeRequest is the body of PUT .../volumes/{vol}/extend.
