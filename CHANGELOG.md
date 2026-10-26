@@ -103,6 +103,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and volume `unreachable`, then `ok` when it answers again; a machine or
   volume whose inspect fails with anything but a 404 is `unknown` until an
   inspect succeeds. An injected status still wins.
+- Docker volume snapshots hold the volume's data: a snapshot copies its files
+  (through a helper container, also while a machine runs on it) into
+  `<data dir>/<namespace>/snapshots/`, with the real `size` and `sha256:`
+  digest, and `snapshot_id` restores them into the new volume. Helpers run
+  the image of the volume's last machine, or `MUDFLAPS_DOCKER_HELPER_IMAGE`
+  (never pulled). The data goes when the snapshot expires, with its app, and
+  with the namespace's data dir.
 
 ### Changed
 

@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
+	posixpath "path"
 	"regexp"
 	"slices"
 	"strings"
@@ -39,6 +41,8 @@ type fakeDaemon struct {
 	// container or volume name, what an inspect of it answers.
 	pingStatus    int
 	inspectStatus map[string]int
+	// helpers is the spec of every helper container created.
+	helpers []ContainerSpec
 }
 
 type fakeContainer struct {
@@ -67,6 +71,7 @@ type fakeNetwork struct {
 type fakeVolume struct {
 	Name   string
 	Labels map[string]string
+	Files  map[string]fakeFile // by path inside the volume
 }
 
 type fakeExec struct {
@@ -118,6 +123,38 @@ func (fd *fakeDaemon) client() *Client {
 func (fd *fakeDaemon) nextID(prefix string) string {
 	fd.seq++
 	return fmt.Sprintf("%s%063d", prefix, fd.seq)
+}
+
+// volumeAt finds the volume mounted in c that holds the absolute path p, with
+// the mount and p's path inside the volume ("" for its root). Callers hold
+// fd.mu.
+func (fd *fakeDaemon) volumeAt(c *fakeContainer, p string) (*fakeVolume, Mount, string) {
+	for _, m := range c.Spec.HostConfig.Mounts {
+		if m.Type != "volume" {
+			continue
+		}
+		if p == m.Target || strings.HasPrefix(p, m.Target+"/") {
+			if v := fd.volumes[m.Source]; v != nil {
+				return v, m, strings.TrimPrefix(strings.TrimPrefix(p, m.Target), "/")
+			}
+		}
+	}
+	return nil, Mount{}, ""
+}
+
+// volumeFiles returns a copy of a volume's files.
+func (fd *fakeDaemon) volumeFiles(name string) map[string]string {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	v := fd.volumes[name]
+	if v == nil {
+		return nil
+	}
+	out := map[string]string{}
+	for p, f := range v.Files {
+		out[p] = string(f.Data)
+	}
+	return out
 }
 
 // failPing makes /_ping answer status (0: answer again).
@@ -329,7 +366,7 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			Labels map[string]string
 		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
-		fd.volumes[in.Name] = &fakeVolume{Name: in.Name, Labels: in.Labels}
+		fd.volumes[in.Name] = &fakeVolume{Name: in.Name, Labels: in.Labels, Files: map[string]fakeFile{}}
 		writeJSONFake(w, 201, map[string]any{"Name": in.Name, "Labels": in.Labels})
 	case r.Method == http.MethodGet && path == "/volumes":
 		out := []Volume{}
@@ -405,6 +442,9 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		c := &fakeContainer{ID: fd.nextID("c"), Name: name, Platform: q.Get("platform"), Spec: spec,
 			State: ContainerState{Status: "created"}, Files: map[string]fakeFile{}}
+		if spec.Labels[LabelHelper] != "" {
+			fd.helpers = append(fd.helpers, spec)
+		}
 		fd.containers[c.ID] = c
 		fd.emit(c, "create", nil)
 		writeJSONFake(w, 201, map[string]any{"Id": c.ID, "Warnings": []string{}})
@@ -534,12 +574,41 @@ func (fd *fakeDaemon) serveContainer(w http.ResponseWriter, r *http.Request, c *
 				fakeError(w, 400, err.Error())
 				return
 			}
-			if hdr.Typeflag == tar.TypeReg {
-				data, _ := io.ReadAll(tr)
-				c.Files["/"+strings.TrimPrefix(hdr.Name, "/")] = fakeFile{Mode: hdr.Mode, Data: data}
+			if hdr.Typeflag != tar.TypeReg {
+				continue
 			}
+			data, _ := io.ReadAll(tr)
+			full := posixpath.Join("/", q.Get("path"), hdr.Name)
+			if v, m, rel := fd.volumeAt(c, full); v != nil {
+				if m.ReadOnly {
+					fakeError(w, 403, "fake daemon: "+m.Target+" is read-only")
+					return
+				}
+				v.Files[rel] = fakeFile{Mode: hdr.Mode, Data: data}
+				continue
+			}
+			c.Files[full] = fakeFile{Mode: hdr.Mode, Data: data}
 		}
 		w.WriteHeader(200)
+	case r.Method == http.MethodGet && op == "archive":
+		// Only a volume's mount point can be read: the archive holds the
+		// directory (named after it) and the volume's files.
+		target := posixpath.Clean(q.Get("path"))
+		v, _, rel := fd.volumeAt(c, target)
+		if v == nil || rel != "" {
+			fakeError(w, 404, "fake daemon: no archive of "+target)
+			return
+		}
+		top := posixpath.Base(target)
+		w.Header().Set("Content-Type", "application/x-tar")
+		tw := tar.NewWriter(w)
+		_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeDir, Name: top + "/", Mode: 0o755, Uid: 1000, Gid: 1000})
+		for _, name := range slices.Sorted(maps.Keys(v.Files)) {
+			f := v.Files[name]
+			_ = tw.WriteHeader(&tar.Header{Typeflag: tar.TypeReg, Name: top + "/" + name, Mode: f.Mode, Size: int64(len(f.Data)), Uid: 1000, Gid: 1000})
+			_, _ = tw.Write(f.Data)
+		}
+		_ = tw.Close()
 	case r.Method == http.MethodPost && op == "exec":
 		if !c.State.Running {
 			fakeError(w, 409, "container "+c.ID+" is not running")

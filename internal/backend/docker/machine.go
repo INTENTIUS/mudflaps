@@ -259,6 +259,11 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 	if err := b.ensureImage(ctx, plan.spec.Image); err != nil {
 		return err
 	}
+	for _, mt := range m.Config.Mounts {
+		if mt.Volume != "" {
+			b.noteVolumeImage(app, mt.Volume, plan.spec.Image)
+		}
+	}
 	cid, err := b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
 	if IsConflict(err) {
 		// A container of this machine survived an earlier attempt: replace it.
@@ -382,6 +387,7 @@ func (b *Backend) Close() error {
 	if b.api != nil {
 		b.api.closeAll()
 	}
+	b.forgetSnapshots()
 	_ = os.RemoveAll(b.dataRoot)
 	if !b.cfg.CleanOnExit {
 		return nil

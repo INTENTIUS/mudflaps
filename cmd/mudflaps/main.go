@@ -60,6 +60,8 @@ func run() error {
 		"docker backend: how often the daemon is pinged")
 	dockerPingFailures := flag.Int("docker-ping-failures", envInt("MUDFLAPS_DOCKER_PING_FAILURES", dockerDefaults.PingFailures),
 		"docker backend: failed pings in a row before every host is reported unreachable")
+	dockerHelperImage := flag.String("docker-helper-image", os.Getenv("MUDFLAPS_DOCKER_HELPER_IMAGE"),
+		"docker backend: image (present on the daemon, never pulled) that copies a volume's data for snapshots when no machine has run on it")
 	dataDir := flag.String("data-dir", os.Getenv("MUDFLAPS_DATA_DIR"),
 		"docker backend: directory for mudflaps' files — /.fly/api sockets, snapshots (in a container: where MUDFLAPS_DATA_VOLUME is mounted)")
 	dataVolume := flag.String("data-volume", os.Getenv("MUDFLAPS_DATA_VOLUME"),
@@ -98,6 +100,7 @@ func run() error {
 			DataVolume:   *dataVolume,
 			PingInterval: *dockerPingInterval,
 			PingFailures: *dockerPingFailures,
+			HelperImage:  *dockerHelperImage,
 		},
 		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle},
 	})

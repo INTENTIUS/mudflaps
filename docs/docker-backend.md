@@ -21,6 +21,7 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-self` | `MUDFLAPS_DOCKER_SELF` | detected | The container mudflaps runs in (ID or name). |
 | `-docker-ping-interval` | `MUDFLAPS_DOCKER_PING_INTERVAL` | `5s` | How often mudflaps pings the daemon (see [Host status](#host-status)). |
 | `-docker-ping-failures` | `MUDFLAPS_DOCKER_PING_FAILURES` | `3` | Failed pings in a row before every host is `unreachable`. |
+| `-docker-helper-image` | `MUDFLAPS_DOCKER_HELPER_IMAGE` | — | Image that copies a volume's data for [snapshots](#volume-snapshots) when no machine has run on the volume; never pulled. |
 | `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
 | `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
@@ -102,6 +103,26 @@ mudflaps asked for are not mistaken for exits.
 
 A volume's size is a record only (Docker volumes have none), so `extend` changes
 the record; deleting a volume removes the Docker volume.
+
+## Volume snapshots
+
+A snapshot copies the volume's files, and a volume created with
+`snapshot_id` gets them back, owners and modes included. mudflaps does both
+with the Engine's archive API through a short-lived helper container that
+mounts the volume (read-only for a snapshot) and is never started, so a
+machine may be running on the volume, stopped, or gone. The helper runs the
+image of the last machine booted on the volume, which is on the daemon
+already; for a volume no machine has used, it runs `MUDFLAPS_DOCKER_HELPER_IMAGE`.
+mudflaps pulls neither: without an image present, the snapshot fails with a
+message that says so.
+
+The snapshot is the tar archive the daemon returns, kept as
+`<data dir>/<namespace>/snapshots/<app>/<snapshot id>.tar`. Its `size` is the
+bytes of the files in it, its `digest` the archive's `sha256:…`. It is removed
+when it expires (`retention_days`, on mudflaps' clock), when its app is
+deleted, and with the data dir when mudflaps stops or starts again. A
+snapshot copies files while the machine may write them: it is not a
+point-in-time image of a block device, as on Fly.
 
 ## Reaching the machines
 
@@ -218,7 +239,6 @@ connect: permission denied`.
 
 - Ports in `services` are not published on the host: traffic comes in through
   the [proxy](proxy.md), HTTP only.
-- Volume snapshots copy no data.
 - `private_ip` is mudflaps' address in the app's `network_cidr`, not the
   container's Docker address.
 - Real Fly runs microVMs; isolation here is a container's.

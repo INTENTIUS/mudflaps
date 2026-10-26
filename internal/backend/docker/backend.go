@@ -60,6 +60,11 @@ type Config struct {
 	// unreachable (DefaultPingInterval, DefaultPingFailures when zero).
 	PingInterval time.Duration
 	PingFailures int
+	// HelperImage is the image of the containers that copy a volume's data
+	// for a snapshot when no machine has run on the volume (otherwise they
+	// run the last machine's image). It must be present on the daemon:
+	// mudflaps never pulls it.
+	HelperImage string
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
@@ -111,6 +116,8 @@ type Backend struct {
 	api *flyAPI
 	// health is what the backend has seen of its hosts.
 	health health
+	// snaps holds the volume snapshots' data.
+	snaps snapshots
 
 	// ctx bounds the background work; Close cancels it.
 	ctx      context.Context
@@ -162,7 +169,8 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 		return nil, err
 	}
 	b := &Backend{cfg: cfg, client: client, store: st, clk: clk, log: log,
-		health: health{unknown: map[hostRef]bool{}}}
+		health: health{unknown: map[hostRef]bool{}},
+		snaps:  snapshots{files: map[string]*snapshotFile{}, images: map[string]string{}}}
 	if err := b.resolveSelf(ctx); err != nil {
 		return nil, err
 	}
@@ -346,6 +354,7 @@ func (b *Backend) DestroyApp(ctx context.Context, app string) error {
 	if b.api != nil {
 		b.api.closeApp(app)
 	}
+	b.forgetApp(app)
 	containers, err := b.client.ListContainers(ctx, b.filter(LabelApp, app))
 	if err != nil {
 		return err
@@ -390,8 +399,11 @@ func (b *Backend) CreateVolume(ctx context.Context, app string, v flaps.Volume) 
 // refused by the daemon.
 func (b *Backend) DestroyVolume(ctx context.Context, app string, v flaps.Volume) error {
 	err := b.client.RemoveVolume(ctx, b.volumeName(app, v.ID), false)
-	if IsNotFound(err) {
-		return nil
+	if err != nil && !IsNotFound(err) {
+		return err
 	}
-	return err
+	b.snaps.mu.Lock()
+	delete(b.snaps.images, app+"/"+v.ID)
+	b.snaps.mu.Unlock()
+	return nil
 }

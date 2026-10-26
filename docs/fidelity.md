@@ -252,9 +252,12 @@ and `GET` lists the volume's snapshots oldest first, each with
 that many days after it was taken, on the injected clock, and disappears from
 the list. `snapshot_id` at volume creation restores from a live snapshot of
 the app (also after its volume was deleted): the new volume is at least the
-snapshot's `volume_size`; an unknown or expired snapshot is a `404`. No data is
-modeled, so `size` is `0` and the digest is random; `volume_size` is taken to
-be in GB. `auto_backup_enabled` does not take daily snapshots.
+snapshot's `volume_size`; an unknown or expired snapshot is a `404`. With the
+memory backend no data is modeled, so `size` is `0` and the digest is random;
+the [docker backend](docker-backend.md#volume-snapshots) copies the volume's
+files, reports their real `size` and digest, and restores them byte for byte.
+`volume_size` is taken to be in GB. `auto_backup_enabled` does not take daily
+snapshots.
 
 `PUT .../extend` with `{size_gb}` grows a volume and answers
 `{needs_restart, volume}`; a size that is not larger than the current one is a

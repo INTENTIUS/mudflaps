@@ -239,12 +239,15 @@ type Mount struct {
 	Type          string         `json:"Type"`
 	Source        string         `json:"Source"`
 	Target        string         `json:"Target"`
+	ReadOnly      bool           `json:"ReadOnly,omitempty"`
 	VolumeOptions *VolumeOptions `json:"VolumeOptions,omitempty"`
 }
 
 // VolumeOptions refines a volume mount. Subpath (API 1.45+) mounts a
-// directory inside the volume instead of its root.
+// directory inside the volume instead of its root; NoCopy keeps Docker from
+// filling an empty volume with the image's files at the mount point.
 type VolumeOptions struct {
+	NoCopy  bool   `json:"NoCopy,omitempty"`
 	Subpath string `json:"Subpath,omitempty"`
 }
 
@@ -407,6 +410,21 @@ func (c *Client) CopyToContainer(ctx context.Context, id, path string, tar io.Re
 		return err
 	}
 	return decodeBody(resp, nil)
+}
+
+// ArchiveFromContainer returns a tar archive of path in a container (a
+// directory comes with its own name as the archive's top entry); the
+// container need not be running. The caller closes it.
+func (c *Client) ArchiveFromContainer(ctx context.Context, id, path string) (io.ReadCloser, error) {
+	if c.version == "" {
+		return nil, errors.New("docker client: API version not negotiated")
+	}
+	resp, err := c.send(ctx, http.MethodGet, "/v"+c.version+"/containers/"+url.PathEscape(id)+"/archive",
+		url.Values{"path": {path}}, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
 }
 
 // ---- exec ----
