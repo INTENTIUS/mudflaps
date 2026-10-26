@@ -4,7 +4,7 @@
 // The conformance oracle for these shapes is github.com/superfly/fly-go
 // (machine_types.go, volume_types.go, flaps/flaps.go, flaps/flaps_machines.go,
 // flaps/flaps_machines_wait.go) together with the published OpenAPI document at
-// https://docs.machines.dev/spec/openapi3.json. mudflaps deliberately does not
+// https://docs.fly.io/api/machines/openapi.json. mudflaps deliberately does not
 // import fly-go so that the build stays self-contained and offline; instead the
 // JSON struct tags below are hand-mirrored against it. Those tags are the
 // contract: a client such as fly-go must be able to marshal into and unmarshal

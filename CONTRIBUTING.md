@@ -34,7 +34,7 @@ commands above should keep CI green.
 - The wire types in `internal/flaps/types.go` are the contract. Their JSON tags
   must match the real flaps wire format. github.com/superfly/fly-go is the
   conformance oracle; when in doubt, check it and the OpenAPI document at
-  https://docs.machines.dev/spec/openapi3.json.
+  https://docs.fly.io/api/machines/openapi.json.
 - Time-dependent behavior (state transitions, lease expiry) goes through the
   `internal/clock` abstraction so tests stay deterministic and fast. Do not call
   `time.Now` or `time.Sleep` directly in the state machine or lease code.

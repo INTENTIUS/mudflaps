@@ -70,7 +70,7 @@ OpenAPI grows.
 
 The wire types live in `internal/flaps/types.go`. Their JSON tags are
 hand-mirrored against [github.com/superfly/fly-go](https://github.com/superfly/fly-go)
-and the [OpenAPI document](https://docs.machines.dev/spec/openapi3.json), which
+and the [OpenAPI document](https://docs.fly.io/api/machines/openapi.json), which
 are the conformance oracles. mudflaps does not import fly-go, so the tags are the
 contract: a client must be able to marshal into and unmarshal out of these types
 unchanged.

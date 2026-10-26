@@ -24,6 +24,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- The OpenAPI links in `CONTRIBUTING.md`, the API coverage page and the
+  `internal/flaps` package doc pointed at
+  `https://docs.machines.dev/spec/openapi3.json`, which now redirects to a 404;
+  they point at `https://docs.fly.io/api/machines/openapi.json`.
 - A machine's `config` now reads back as the client sent it. Members mudflaps
   does not model — `files`, `init`, `stop_config`, `checks`, `dns`,
   `processes`, `services[].autostop`/`autostart`/`min_machines_running`/
