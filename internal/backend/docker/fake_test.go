@@ -496,6 +496,13 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			fakeError(w, 404, "No such image: "+spec.Image)
 			return
 		}
+		// Like Docker, a named volume that does not exist is created, empty
+		// and without labels.
+		for _, m := range spec.HostConfig.Mounts {
+			if m.Type == "volume" && fd.volumes[m.Source] == nil {
+				fd.volumes[m.Source] = &fakeVolume{Name: m.Source, Files: map[string]fakeFile{}}
+			}
+		}
 		c := &fakeContainer{ID: fd.nextID("c"), Name: name, Platform: q.Get("platform"), Spec: spec,
 			State: ContainerState{Status: "created"}, Files: map[string]fakeFile{}}
 		if spec.Labels[LabelHelper] != "" {

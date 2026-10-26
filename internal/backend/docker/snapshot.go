@@ -171,7 +171,7 @@ func (b *Backend) withHelper(ctx context.Context, app, volumeID, image string, r
 				ReadOnly: readOnly, VolumeOptions: &VolumeOptions{NoCopy: true}}},
 		},
 	}
-	cid, err := b.client.CreateContainer(ctx, name, "", spec)
+	cid, err := b.createContainer(ctx, app, []string{volumeID}, name, spec)
 	if err != nil {
 		return fmt.Errorf("helper container: %w", err)
 	}

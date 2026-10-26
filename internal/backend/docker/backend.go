@@ -118,6 +118,13 @@ type Backend struct {
 	health health
 	// snaps holds the volume snapshots' data.
 	snaps snapshots
+	// closed are the apps DestroyApp has taken down, or is taking down: their
+	// machines' queued operations no longer run.
+	closedMu sync.Mutex
+	closed   map[string]bool
+	// volumes orders container creation, which checks the volumes first,
+	// before volume removal (see createContainer).
+	volumes sync.RWMutex
 
 	// ctx bounds the background work; Close cancels it.
 	ctx      context.Context
@@ -170,7 +177,8 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	}
 	b := &Backend{cfg: cfg, client: client, store: st, clk: clk, log: log,
 		health: health{unknown: map[hostRef]bool{}},
-		snaps:  snapshots{files: map[string]*snapshotFile{}, images: map[string]string{}}}
+		snaps:  snapshots{files: map[string]*snapshotFile{}, images: map[string]string{}},
+		closed: map[string]bool{}}
 	if err := b.resolveSelf(ctx); err != nil {
 		return nil, err
 	}
@@ -295,7 +303,7 @@ func (b *Backend) removeNamespace(ctx context.Context, r namespaceResources) err
 		}
 	}
 	for _, v := range r.volumes {
-		if err := b.client.RemoveVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
+		if err := b.removeVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
 			errs = append(errs, err)
 		}
 	}
@@ -336,6 +344,7 @@ func firstName(names []string) string {
 // reach the outside, as on Fly — and joins mudflaps' own container to it when
 // it runs in one.
 func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
+	b.closeApp(app.Name, false) // a new app, even if one had its name
 	id, err := b.client.CreateNetwork(ctx, b.networkName(app.Name), b.labels(LabelApp, app.Name))
 	if err != nil {
 		return err
@@ -350,7 +359,22 @@ func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
 // DestroyApp removes everything the app has on the daemon: its containers
 // (forcibly, waiting for those already being removed), then its volumes and
 // its network; and its machines' /.fly/api sockets.
-func (b *Backend) DestroyApp(ctx context.Context, app string) error {
+//
+// From its start no operation of the app's machines runs any more: those
+// queued are dropped, and the one under way ends before the containers go.
+// So nothing creates a container behind it — nor, in place of a volume it
+// removed, an empty volume without labels. If it fails, the app stays and its
+// machines take operations again; those dropped meanwhile are lost.
+func (b *Backend) DestroyApp(ctx context.Context, app string) (err error) {
+	b.closeApp(app, true)
+	defer func() {
+		if err != nil {
+			b.closeApp(app, false)
+		}
+	}()
+	if err := b.jobs.flush(ctx, machineKey(app, "")); err != nil {
+		return err
+	}
 	if b.api != nil {
 		b.api.closeApp(app)
 	}
@@ -369,7 +393,7 @@ func (b *Backend) DestroyApp(ctx context.Context, app string) error {
 		return err
 	}
 	for _, v := range volumes {
-		if err := b.client.RemoveVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
+		if err := b.removeVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
 			return err
 		}
 	}
@@ -386,6 +410,24 @@ func (b *Backend) DestroyApp(ctx context.Context, app string) error {
 	return nil
 }
 
+// closeApp marks the app as being destroyed (its machines' queued operations
+// are dropped) or, with closed false, as taking operations.
+func (b *Backend) closeApp(app string, closed bool) {
+	b.closedMu.Lock()
+	defer b.closedMu.Unlock()
+	if closed {
+		b.closed[app] = true
+	} else {
+		delete(b.closed, app)
+	}
+}
+
+func (b *Backend) appClosed(app string) bool {
+	b.closedMu.Lock()
+	defer b.closedMu.Unlock()
+	return b.closed[app]
+}
+
 // ---- volumes ----
 
 // CreateVolume creates the Docker volume behind a volume. Docker volumes have
@@ -396,9 +438,10 @@ func (b *Backend) CreateVolume(ctx context.Context, app string, v flaps.Volume) 
 }
 
 // DestroyVolume removes the Docker volume. One a container still uses is
-// refused by the daemon.
+// refused by the daemon; once it is gone, no container that mounts it is
+// created any more (see createContainer).
 func (b *Backend) DestroyVolume(ctx context.Context, app string, v flaps.Volume) error {
-	err := b.client.RemoveVolume(ctx, b.volumeName(app, v.ID), false)
+	err := b.removeVolume(ctx, b.volumeName(app, v.ID), false)
 	if err != nil && !IsNotFound(err) {
 		return err
 	}

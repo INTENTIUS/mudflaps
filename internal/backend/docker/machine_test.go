@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -65,6 +66,9 @@ func TestCreateBuildsTheContainer(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, _, err := st.SetSecret("demo", "CERT", base64.StdEncoding.EncodeToString([]byte("PEM")), "t"); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateVolume(t.Context(), "demo", flaps.Volume{ID: "vol_data"}); err != nil {
 		t.Fatal(err)
 	}
 	conf := base64.StdEncoding.EncodeToString([]byte("key = 1\n"))
@@ -273,6 +277,87 @@ func TestLifecycle(t *testing.T) {
 	}
 	if fd.container("mf-demo-m1") != nil {
 		t.Fatal("destroy left the container")
+	}
+}
+
+// Once DestroyApp starts, no operation of the app's machines runs: one
+// queued behind the operation under way is dropped, so it cannot create a
+// container — and with it an empty volume without labels — after the app's
+// resources are gone.
+func TestNoMachineOperationAfterDestroyApp(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	ctx := t.Context()
+	if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+		t.Fatal(err)
+	}
+	newMachine(t, st, "m1", `{"image": "app:1", "mounts": [{"volume": "vol_1", "path": "/data"}]}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+
+	// An operation under way holds the queue; an update waits behind it.
+	busy, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock) // runs before the backend's Close, which waits for the job
+	b.jobs.run(machineKey("demo", "m1"), func() { close(busy); <-release })
+	<-busy
+	setState(t, st, "m1", flaps.StateReplacing)
+	b.Update("demo", "m1", true)
+
+	done := make(chan error, 1)
+	go func() { done <- b.DestroyApp(ctx, "demo") }()
+	select {
+	case err := <-done:
+		t.Fatalf("DestroyApp returned (%v) before the operation under way ended", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	unblock()
+	if err := <-done; err != nil {
+		t.Fatalf("DestroyApp: %v", err)
+	}
+	if err := b.jobs.flush(ctx, machineKey("demo", "")); err != nil {
+		t.Fatal(err)
+	}
+	if c := fd.container("mf-demo-m1"); c != nil {
+		t.Fatalf("a container was created after DestroyApp: %+v", c)
+	}
+	if vols, _ := fd.client().ListVolumes(ctx, nil); len(vols) != 0 {
+		t.Fatalf("volumes left after DestroyApp: %+v", vols)
+	}
+
+	// An app created again under the same name takes operations.
+	if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	newMachine(t, st, "m2", `{"image": "app:1"}`, flaps.StateCreating)
+	b.Create("demo", "m2")
+	waitState(t, st, "m2", flaps.StateStarted)
+}
+
+// A container is created only while the volumes it mounts exist: one whose
+// volume is gone fails, and Docker does not get to create an empty volume in
+// its place. The same holds for the helpers of snapshots.
+func TestContainerNeedsItsVolumes(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	ctx := t.Context()
+	newMachine(t, st, "m1", `{"image": "app:1", "mounts": [{"volume": "vol_gone", "path": "/data"}]}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateFailed)
+	if c := fd.container("mf-demo-m1"); c != nil {
+		t.Fatalf("container created without its volume: %+v", c)
+	}
+	err := b.withHelper(ctx, "demo", "vol_gone", "app:1", false, func(string) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "vol_gone") {
+		t.Fatalf("helper on a missing volume = %v, want an error naming it", err)
+	}
+	if vols, _ := fd.client().ListVolumes(ctx, nil); len(vols) != 0 {
+		t.Fatalf("Docker created volumes: %+v", vols)
 	}
 }
 

@@ -106,7 +106,14 @@ the record; deleting a volume removes the Docker volume. Deleting an app
 removes its containers, then its volumes and its network. When the daemon is
 already removing a container — say, the machine was just destroyed with
 `force` — mudflaps waits for that removal instead of failing on the daemon's
-`409`, so the app's `DELETE` still answers `202`.
+`409`, so the app's `DELETE` still answers `202`. From the moment an app's
+deletion starts its machines take no more operations: those queued are
+dropped, and the one under way ends before the containers go.
+
+mudflaps creates a container only while the volumes it mounts exist: for a
+missing named volume Docker would create an empty one, without mudflaps'
+labels, which no cleanup by namespace would find. A machine whose volume is
+gone settles in `failed` instead.
 
 ## Volume snapshots
 

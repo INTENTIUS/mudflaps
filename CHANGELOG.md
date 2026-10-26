@@ -201,6 +201,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in progress"). mudflaps now waits for a removal already under way, here and
   wherever it removes a container, and removes the app's volumes and network
   only once its containers are gone.
+- Docker backend: an operation queued on a machine (an update, a restart)
+  could run while its app was being deleted, or after its volume was, and
+  create a container mounting a volume mudflaps had removed. Docker then
+  created that volume again, empty and without labels, out of reach of the
+  cleanup by namespace. Once an app's deletion starts its machines' queued
+  operations are dropped, and a container is created only after checking that
+  its volumes still exist (a machine whose volume is gone settles in
+  `failed`).
 
 ## [0.5.0] - 2026-07-16
 

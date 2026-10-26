@@ -59,12 +59,40 @@ func (s *serial) drain(key string) {
 	}
 }
 
-// machineKey identifies a machine's queue.
+// flush waits until every queue whose key starts with prefix has run the jobs
+// queued before the call, or ctx ends.
+func (s *serial) flush(ctx context.Context, prefix string) error {
+	s.mu.Lock()
+	var done []chan struct{}
+	for key, jobs := range s.queues {
+		if strings.HasPrefix(key, prefix) {
+			ch := make(chan struct{})
+			s.queues[key] = append(jobs, func() { close(ch) })
+			done = append(done, ch)
+		}
+	}
+	s.mu.Unlock()
+	for _, ch := range done {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// machineKey identifies a machine's queue; machineKey(app, "") prefixes the
+// queues of all the app's machines.
 func machineKey(app, machineID string) string { return app + "/" + machineID }
 
-// enqueue runs op for a machine on its queue, with the backend's context.
+// enqueue runs op for a machine on its queue, with the backend's context —
+// unless the machine's app is being destroyed by then (see DestroyApp).
 func (b *Backend) enqueue(app, machineID, what string, op func(ctx context.Context) error) {
 	b.jobs.run(machineKey(app, machineID), func() {
+		if b.appClosed(app) {
+			return
+		}
 		if err := op(b.ctx); err != nil && b.ctx.Err() == nil {
 			b.log.Warn("docker machine operation failed", "op", what, "app", app, "machine", machineID, "err", err)
 		}
@@ -264,18 +292,20 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 	if err := b.ensureImage(ctx, plan.spec.Image); err != nil {
 		return err
 	}
+	var volumes []string
 	for _, mt := range m.Config.Mounts {
 		if mt.Volume != "" {
+			volumes = append(volumes, mt.Volume)
 			b.noteVolumeImage(app, mt.Volume, plan.spec.Image)
 		}
 	}
-	cid, err := b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
+	cid, err := b.createContainer(ctx, app, volumes, plan.name, plan.spec)
 	if IsConflict(err) {
 		// A container of this machine survived an earlier attempt: replace it.
 		if err := b.removeContainer(ctx, plan.name); err != nil {
 			return err
 		}
-		cid, err = b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
+		cid, err = b.createContainer(ctx, app, volumes, plan.name, plan.spec)
 	}
 	if err != nil {
 		return err
@@ -290,6 +320,32 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 		}
 	}
 	return b.client.StartContainer(ctx, cid)
+}
+
+// createContainer creates a container once it has checked that the app's
+// volumes it mounts (by ID) still exist: for a named volume that is missing,
+// Docker would create an empty one, without mudflaps' labels. Volume removals
+// wait until the container exists — and then the daemon refuses to remove a
+// volume in use.
+func (b *Backend) createContainer(ctx context.Context, app string, volumes []string, name string, spec ContainerSpec) (string, error) {
+	b.volumes.RLock()
+	defer b.volumes.RUnlock()
+	for _, id := range volumes {
+		if _, err := b.inspectVolume(ctx, app, id); IsNotFound(err) {
+			return "", fmt.Errorf("volume %s does not exist any more", id)
+		} else if err != nil {
+			return "", fmt.Errorf("volume %s: %w", id, err)
+		}
+	}
+	return b.client.CreateContainer(ctx, name, b.cfg.Platform, spec)
+}
+
+// removeVolume removes a Docker volume once no container creation that
+// checked it is under way (see createContainer).
+func (b *Backend) removeVolume(ctx context.Context, name string, force bool) error {
+	b.volumes.Lock()
+	defer b.volumes.Unlock()
+	return b.client.RemoveVolume(ctx, name, force)
 }
 
 // removeContainer removes a container forcibly. When the daemon is already
