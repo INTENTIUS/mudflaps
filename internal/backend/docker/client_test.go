@@ -258,11 +258,24 @@ func TestContainers(t *testing.T) {
 	if err != nil || len(list) != 1 || list[0].Names[0] != "/mf-demo-m1" {
 		t.Fatalf("ListContainers = %+v, %v", list, err)
 	}
-	if err := cl.RemoveContainer(ctx, id, true); err != nil {
-		t.Fatalf("RemoveContainer: %v", err)
+	fd.startRemoval(id)
+	if err := cl.RemoveContainer(ctx, id, true); !IsRemovalInProgress(err) || !IsConflict(err) {
+		t.Fatalf("RemoveContainer during a removal = %v, want 409 already in progress", err)
 	}
-	if _, err := cl.InspectContainer(ctx, id); !IsNotFound(err) {
-		t.Fatalf("inspect after remove = %v, want not found", err)
+	waited := make(chan error, 1)
+	go func() { waited <- cl.WaitContainerRemoved(ctx, id) }()
+	for !slices.Contains(fd.callLog(), "POST /containers/"+id+"/wait") {
+		time.Sleep(time.Millisecond)
+	}
+	fd.finishRemoval(id)
+	if err := <-waited; err != nil {
+		t.Fatalf("WaitContainerRemoved: %v", err)
+	}
+	if err := cl.WaitContainerRemoved(ctx, id); !IsNotFound(err) {
+		t.Fatalf("WaitContainerRemoved of a gone container = %v, want not found", err)
+	}
+	if err := cl.RemoveContainer(ctx, id, true); !IsNotFound(err) || IsRemovalInProgress(err) {
+		t.Fatalf("RemoveContainer of a gone container = %v, want not found", err)
 	}
 }
 

@@ -102,7 +102,11 @@ or `failed` (any other code, or an OOM kill), with an `exit` event. Stops
 mudflaps asked for are not mistaken for exits.
 
 A volume's size is a record only (Docker volumes have none), so `extend` changes
-the record; deleting a volume removes the Docker volume.
+the record; deleting a volume removes the Docker volume. Deleting an app
+removes its containers, then its volumes and its network. When the daemon is
+already removing a container — say, the machine was just destroyed with
+`force` — mudflaps waits for that removal instead of failing on the daemon's
+`409`, so the app's `DELETE` still answers `202`.
 
 ## Volume snapshots
 

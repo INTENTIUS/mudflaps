@@ -323,6 +323,12 @@ func (c *Client) RemoveContainer(ctx context.Context, id string, force bool) err
 	return c.do(ctx, http.MethodDelete, "/containers/"+url.PathEscape(id), q, nil, nil)
 }
 
+// WaitContainerRemoved returns once the container is removed. A container
+// that does not exist (any more) answers 404.
+func (c *Client) WaitContainerRemoved(ctx context.Context, id string) error {
+	return c.do(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/wait", url.Values{"condition": {"removed"}}, nil, nil)
+}
+
 // ContainerState is the State of an inspected container.
 type ContainerState struct {
 	Status     string `json:"Status"`

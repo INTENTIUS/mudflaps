@@ -176,7 +176,7 @@ func (b *Backend) withHelper(ctx context.Context, app, volumeID, image string, r
 		return fmt.Errorf("helper container: %w", err)
 	}
 	defer func() {
-		if err := b.client.RemoveContainer(context.WithoutCancel(ctx), cid, true); err != nil && !IsNotFound(err) {
+		if err := b.removeContainer(context.WithoutCancel(ctx), cid); err != nil {
 			b.log.Warn("docker: removing a helper container failed", "container", name, "err", err)
 		}
 	}()

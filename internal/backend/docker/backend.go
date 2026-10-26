@@ -284,7 +284,7 @@ func (b *Backend) listNamespace(ctx context.Context) (namespaceResources, error)
 func (b *Backend) removeNamespace(ctx context.Context, r namespaceResources) error {
 	var errs []error
 	for _, c := range r.containers {
-		if err := b.client.RemoveContainer(ctx, c.ID, true); err != nil && !IsNotFound(err) {
+		if err := b.removeContainer(ctx, c.ID); err != nil {
 			errs = append(errs, err)
 		}
 	}
@@ -348,8 +348,8 @@ func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
 }
 
 // DestroyApp removes everything the app has on the daemon: its containers
-// (forcibly), its volumes and its network; and its machines' /.fly/api
-// sockets.
+// (forcibly, waiting for those already being removed), then its volumes and
+// its network; and its machines' /.fly/api sockets.
 func (b *Backend) DestroyApp(ctx context.Context, app string) error {
 	if b.api != nil {
 		b.api.closeApp(app)
@@ -360,7 +360,7 @@ func (b *Backend) DestroyApp(ctx context.Context, app string) error {
 		return err
 	}
 	for _, c := range containers {
-		if err := b.client.RemoveContainer(ctx, c.ID, true); err != nil && !IsNotFound(err) {
+		if err := b.removeContainer(ctx, c.ID); err != nil {
 			return err
 		}
 	}

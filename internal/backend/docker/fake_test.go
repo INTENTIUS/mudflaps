@@ -54,6 +54,9 @@ type fakeContainer struct {
 	Files    map[string]fakeFile
 	Signals  []string
 	Stops    []string // "signal/timeout" of each stop
+	// Removing marks a removal someone else started: removing it again
+	// answers 409 until finishRemoval.
+	Removing bool
 }
 
 type fakeFile struct {
@@ -217,6 +220,54 @@ func (fd *fakeDaemon) crash(ref string, exitCode int, oom bool) {
 	}
 }
 
+// startRemoval starts removing a container on someone else's behalf, as
+// docker rm -f does while the daemon kills it; finishRemoval completes it.
+func (fd *fakeDaemon) startRemoval(ref string) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	c := fd.find(ref)
+	if c == nil {
+		fd.t.Fatalf("startRemoval: no container %s", ref)
+	}
+	c.Removing = true
+}
+
+func (fd *fakeDaemon) finishRemoval(ref string) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if c := fd.find(ref); c != nil {
+		delete(fd.containers, c.ID)
+		fd.emit(c, "destroy", nil)
+	}
+}
+
+// serveWaitRemoved answers POST /containers/{id}/wait?condition=removed once
+// the container is gone, or 404 when there is none.
+func (fd *fakeDaemon) serveWaitRemoved(w http.ResponseWriter, r *http.Request, ref string) {
+	fd.mu.Lock()
+	fd.calls = append(fd.calls, r.Method+" /containers/"+ref+"/wait")
+	known := fd.find(ref) != nil
+	fd.mu.Unlock()
+	if !known {
+		fakeError(w, 404, "No such container: "+ref)
+		return
+	}
+	for {
+		fd.mu.Lock()
+		gone := fd.find(ref) == nil
+		fd.mu.Unlock()
+		if gone {
+			writeJSONFake(w, 200, map[string]int{"StatusCode": 0})
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-time.After(2 * time.Millisecond):
+		}
+	}
+}
+
 // network finds a network by ID or name; callers hold fd.mu.
 func (fd *fakeDaemon) network(ref string) *fakeNetwork {
 	for id, n := range fd.networks {
@@ -282,6 +333,11 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 		fd.calls = append(fd.calls, r.Method+" "+path)
 		fd.mu.Unlock()
 		fd.serveEvents(w, r)
+		return
+	}
+	if seg := strings.Split(strings.Trim(path, "/"), "/"); r.Method == http.MethodPost && len(seg) == 3 &&
+		seg[0] == "containers" && seg[2] == "wait" && r.URL.Query().Get("condition") == "removed" {
+		fd.serveWaitRemoved(w, r, seg[1])
 		return
 	}
 	fd.mu.Lock()
@@ -545,6 +601,8 @@ func (fd *fakeDaemon) serveContainer(w http.ResponseWriter, r *http.Request, c *
 		c.State.Paused, c.State.Status = false, "running"
 		fd.emit(c, "unpause", nil)
 		w.WriteHeader(204)
+	case r.Method == http.MethodDelete && op == "" && c.Removing:
+		fakeError(w, 409, "removal of container "+c.ID+" is already in progress")
 	case r.Method == http.MethodDelete && op == "":
 		if c.State.Running && q.Get("force") != "true" {
 			fakeError(w, 409, "cannot remove a running container")

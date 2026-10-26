@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
@@ -164,6 +165,72 @@ func TestAppNetworks(t *testing.T) {
 	}
 	if kept, _ := cl.ListNetworks(ctx, []string{LabelApp + "=keep"}); len(kept) != 1 {
 		t.Fatal("DestroyApp removed another app's network")
+	}
+}
+
+// DestroyApp, and a machine's destroy, wait for a removal of a container the
+// daemon is already doing (it answers 409) instead of failing, and remove the
+// app's volumes and network only once the container is gone.
+func TestRemovalInProgressIsWaitedFor(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	ctx := t.Context()
+	if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+		t.Fatal(err)
+	}
+	newMachine(t, st, "m1", `{"image": "app:1", "mounts": [{"volume": "vol_1", "path": "/data"}]}`, flaps.StateCreating)
+	newMachine(t, st, "m2", `{"image": "app:1"}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	b.Create("demo", "m2")
+	waitState(t, st, "m1", flaps.StateStarted)
+	waitState(t, st, "m2", flaps.StateStarted)
+
+	// A machine's destroy waits for the removal and then reaps the machine.
+	fd.startRemoval("mf-demo-m2")
+	setState(t, st, "m2", flaps.StateDestroying)
+	b.Destroy("demo", "m2")
+	time.Sleep(30 * time.Millisecond)
+	if _, err := st.GetMachine("demo", "m2"); err != nil {
+		t.Fatal("the machine was reaped while its container was still being removed")
+	}
+	fd.finishRemoval("mf-demo-m2")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := st.GetMachine("demo", "m2"); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("destroy did not reap the machine once its container was gone")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	// DestroyApp waits too, and keeps the volume and the network meanwhile.
+	fd.startRemoval("mf-demo-m1")
+	done := make(chan error, 1)
+	go func() { done <- b.DestroyApp(ctx, "demo") }()
+	select {
+	case err := <-done:
+		t.Fatalf("DestroyApp returned (%v) while the container was still being removed", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+	if fd.volumeFiles("mf-demo-vol_1") == nil {
+		t.Fatal("DestroyApp removed the volume before the container was gone")
+	}
+	fd.finishRemoval("mf-demo-m1")
+	if err := <-done; err != nil {
+		t.Fatalf("DestroyApp = %v, want nil", err)
+	}
+	cl := fd.client()
+	if left, _ := cl.ListVolumes(ctx, []string{LabelApp + "=demo"}); len(left) != 0 {
+		t.Fatalf("DestroyApp left volumes: %+v", left)
+	}
+	if left, _ := cl.ListNetworks(ctx, []string{LabelApp + "=demo"}); len(left) != 0 {
+		t.Fatalf("DestroyApp left networks: %+v", left)
 	}
 }
 

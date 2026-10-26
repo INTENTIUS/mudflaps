@@ -191,7 +191,7 @@ func (b *Backend) Update(app, machineID string, launch bool) {
 		if err := b.client.StopContainer(ctx, name, "", nil); err != nil && !IsNotFound(err) {
 			b.log.Warn("docker update: stop of the old container failed", "app", app, "machine", machineID, "err", err)
 		}
-		if err := b.client.RemoveContainer(ctx, name, true); err != nil && !IsNotFound(err) {
+		if err := b.removeContainer(ctx, name); err != nil {
 			b.settle(app, machineID, flaps.StateFailed, flaps.EventUpdate)
 			return err
 		}
@@ -207,8 +207,7 @@ func (b *Backend) Update(app, machineID string, launch bool) {
 // store, as the memory backend reaps it.
 func (b *Backend) Destroy(app, machineID string) {
 	b.enqueue(app, machineID, "destroy", func(ctx context.Context) error {
-		err := b.client.RemoveContainer(ctx, b.containerName(app, machineID), true)
-		if err != nil && !IsNotFound(err) {
+		if err := b.removeContainer(ctx, b.containerName(app, machineID)); err != nil {
 			return err
 		}
 		if b.api != nil {
@@ -273,7 +272,7 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 	cid, err := b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
 	if IsConflict(err) {
 		// A container of this machine survived an earlier attempt: replace it.
-		if err := b.client.RemoveContainer(ctx, plan.name, true); err != nil && !IsNotFound(err) {
+		if err := b.removeContainer(ctx, plan.name); err != nil {
 			return err
 		}
 		cid, err = b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
@@ -291,6 +290,21 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 		}
 	}
 	return b.client.StartContainer(ctx, cid)
+}
+
+// removeContainer removes a container forcibly. When the daemon is already
+// removing it — for another operation of mudflaps, or for someone else — it
+// waits for that removal instead of failing on the daemon's 409. A container
+// that is gone counts as removed.
+func (b *Backend) removeContainer(ctx context.Context, id string) error {
+	err := b.client.RemoveContainer(ctx, id, true)
+	if IsRemovalInProgress(err) {
+		err = b.client.WaitContainerRemoved(ctx, id)
+	}
+	if IsNotFound(err) {
+		return nil
+	}
+	return err
 }
 
 // ensureImage pulls the image for the configured platform unless it is

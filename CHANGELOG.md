@@ -195,6 +195,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `skip_launch` the new version is recorded without booting: the machine goes
   through `replacing` and rests in `stopped` (an `update` event, no `launch`),
   or stays `created` if it never booted. This holds for both backends.
+- Docker backend: deleting an app right after destroying one of its machines
+  with `force` answered `500`, because the daemon was still removing the
+  machine's container and refused a second removal (`409`, "removal … already
+  in progress"). mudflaps now waits for a removal already under way, here and
+  wherever it removes a container, and removes the app's volumes and network
+  only once its containers are gone.
 
 ## [0.5.0] - 2026-07-16
 

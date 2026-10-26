@@ -155,6 +155,14 @@ func IsNotFound(err error) bool { return hasStatus(err, http.StatusNotFound) }
 // IsConflict reports whether err is a 409 from the daemon.
 func IsConflict(err error) bool { return hasStatus(err, http.StatusConflict) }
 
+// IsRemovalInProgress reports whether err is the daemon's 409 for a container
+// that another request is already removing.
+func IsRemovalInProgress(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusConflict &&
+		strings.Contains(apiErr.Message, "already in progress")
+}
+
 func hasStatus(err error, code int) bool {
 	var apiErr *APIError
 	return errors.As(err, &apiErr) && apiErr.StatusCode == code
