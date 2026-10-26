@@ -105,6 +105,16 @@ type Machine struct {
 	// it is answered as IncompleteConfig instead of Config (see MarshalJSON).
 	HostStatus       HostStatus     `json:"host_status,omitempty"`
 	IncompleteConfig *MachineConfig `json:"incomplete_config,omitempty"`
+
+	// Version is the same value as InstanceID (the spec deprecates the
+	// latter); MarshalJSON fills it in.
+	Version string `json:"version,omitempty"`
+	// LeaseNonce is set only on the create response of a machine created with
+	// lease_ttl: the nonce of the lease taken on it.
+	LeaseNonce string `json:"nonce,omitempty"`
+	// Checks reports the health checks the config defines; MarshalJSON
+	// derives them from the config and state (see checks.go).
+	Checks []CheckStatus `json:"checks,omitempty"`
 }
 
 // HostStatus is the health of the host behind a machine or volume.
@@ -122,11 +132,13 @@ func (h HostStatus) Valid() bool {
 	return h == HostStatusOK || h == HostStatusUnknown || h == HostStatusUnreachable
 }
 
-// MarshalJSON encodes a machine as flaps does: while its host status is set
-// and not "ok", the config is answered as incomplete_config and config is
-// left out.
+// MarshalJSON encodes a machine as flaps does: version mirrors instance_id,
+// checks come from the config, and while its host status is set and not "ok"
+// the config is answered as incomplete_config and config is left out.
 func (m Machine) MarshalJSON() ([]byte, error) {
 	type machine Machine
+	m.Version = m.InstanceID
+	m.Checks = checkStatuses(m.Config, m.State, m.UpdatedAt)
 	if m.HostStatus != "" && m.HostStatus != HostStatusOK && m.Config != nil {
 		m.IncompleteConfig, m.Config = m.Config, nil
 	}
@@ -233,6 +245,12 @@ type CreateMachineRequest struct {
 	Config     *MachineConfig `json:"config,omitempty"`
 	SkipLaunch bool           `json:"skip_launch,omitempty"`
 	LeaseNonce string         `json:"lease_nonce,omitempty"`
+	// LeaseTTL (seconds), on create, takes a lease on the new machine and
+	// returns its nonce in the response.
+	LeaseTTL int `json:"lease_ttl,omitempty"`
+	// CurrentVersion, on update, rejects the update with 409 unless it is
+	// still the machine's version.
+	CurrentVersion string `json:"current_version,omitempty"`
 }
 
 // App is a Fly application as exposed by flaps (the spec's App schema; fly-go's

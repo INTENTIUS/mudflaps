@@ -133,6 +133,9 @@ header.
 - Leases carry a TTL and expire on the injected clock; after expiry the machine
   is unguarded again.
 - Refresh and release require the matching nonce.
+- `lease_ttl` on machine creation takes a lease on the new machine; the
+  create response carries its `nonce`, as the spec describes, and no other
+  response does.
 
 ## The wait endpoint
 
@@ -150,6 +153,23 @@ Updating a machine mints a fresh `instance_id` unique to the new version,
 synchronously, so the update response already carries the new identity (only the
 boot to `started` is async). The prior version is marked `replaced`, and mudflaps
 keeps the instance-ID history internally.
+
+Every machine read carries `version`, the same value as `instance_id` (which
+the spec deprecates). An update whose `current_version` is no longer the
+machine's version is rejected with `409` and changes nothing, as the spec
+describes.
+
+## Health checks
+
+A machine reports `checks` derived from its config: one per entry of
+`config.checks`, by name, then one per check of each service, named
+`servicecheck-NN-<type>-<port>` (the `servicecheck-` prefix is what fly-go uses
+to tell service checks apart; the rest of the name is mudflaps' own). mudflaps
+runs no check: they are `passing` while the machine is `started` and `warning`
+— a check that has not run yet — in any other state; `critical` is never
+reported, and `output` is empty.
+
+Machine `events` are not reported.
 
 ## Apps
 

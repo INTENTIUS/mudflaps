@@ -442,6 +442,16 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// lease_ttl takes a lease on the new machine; only this response carries
+	// its nonce.
+	if req.LeaseTTL > 0 {
+		l, err := s.leases.Acquire(leaseKey(app, created.ID), "mudflaps", "", time.Duration(req.LeaseTTL)*time.Second)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		created.LeaseNonce = l.Nonce
+	}
 	if !req.SkipLaunch {
 		s.backend.Create(app, created.ID)
 	}
@@ -491,7 +501,13 @@ func (s *Server) machineVersions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, versions)
 }
 
-// updateMachine applies a new config and churns the instance_id (version churn).
+// errVersionMismatch rejects an update whose current_version is no longer the
+// machine's version.
+var errVersionMismatch = errors.New("current_version does not match the machine's version")
+
+// updateMachine applies a new config and churns the instance_id (version
+// churn). A current_version that is no longer the machine's rejects it with
+// 409, changing nothing.
 func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
@@ -514,6 +530,9 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 		if err := checkHost("machine", m.HostStatus); err != nil {
 			return err
 		}
+		if req.CurrentVersion != "" && req.CurrentVersion != m.InstanceID {
+			return errVersionMismatch
+		}
 		if req.Config != nil {
 			m.Config = req.Config
 		}
@@ -534,6 +553,10 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
+	if errors.Is(err, errVersionMismatch) {
+		s.writeError(w, http.StatusConflict, err.Error())
+		return
+	}
 	if s.handleHostDown(w, err) || s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
 		return
 	}

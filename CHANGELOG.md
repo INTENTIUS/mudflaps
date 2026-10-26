@@ -40,6 +40,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status`. A machine whose host
   is not `ok` answers its config as `incomplete_config`, as flaps does.
   `/_mudflaps/health` lists these routes under `control`.
+- Machines carry `version` (the same value as `instance_id`), and an update
+  with a `current_version` that is no longer the machine's answers `409`
+  without changing it. `lease_ttl` on create takes a lease and returns its
+  `nonce` in the create response. `checks` report the config's checks
+  (`config.checks` by name, service checks as `servicecheck-NN-<type>-<port>`),
+  `passing` while the machine is started and `warning` otherwise.
 
 ### Changed
 
