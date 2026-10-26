@@ -154,11 +154,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   succeed and leave the volume with its holder.
 - Deleting a volume that is attached to a machine answers `412`
   (`failed_precondition`) and leaves the volume; it used to delete it.
-- While a machine's or volume's injected `host_status` is not `ok`, the
-  operations that need the host answer `503` (`unavailable: …`) and change
-  nothing: start, stop, restart, suspend, update, exec, signal, ps and a
-  destroy without `force` on a machine; extend, snapshot and delete on a
-  volume. Reads and a forced destroy still work.
+- While a machine's or volume's `host_status` (injected, or observed by the
+  backend) is not `ok`, the operations that need the host answer `503`
+  (`unavailable: …`) and change nothing: start, stop, restart, suspend,
+  update, exec, signal, ps and a destroy without `force` on a machine;
+  extend, snapshot and delete on a volume. Reads and a forced destroy still
+  work.
 - `GET /v1/orgs/{org}/machines` and `/volumes` answer the spec's objects
   instead of bare arrays: machine overviews (with `app_name`, `version` and a
   reduced config) oldest `updated_at` first with `next_cursor`,

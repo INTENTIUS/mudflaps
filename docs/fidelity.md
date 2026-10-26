@@ -333,7 +333,11 @@ simulate TLS: `tls` handlers and `force_https` are ignored and everything is
 plain HTTP (`X-Forwarded-Proto: http`). TCP services, `concurrency` limits,
 `fly-replay` and the primary region are not modeled either; autostop stops a
 machine after a period without traffic rather than by the soft-limit rule, and
-`min_machines_running` counts the whole app. The proxy's error statuses are
+`min_machines_running` counts the whole app. Fly stops a machine when the
+region's load would fit on one machine fewer, under their `soft_limit`; with
+a single machine that means no load at all, so for an app with one machine
+the two rules stop it alike. They differ when several machines share light
+traffic: Fly stops some of them, mudflaps only those with none. The proxy's error statuses are
 mudflaps' choice; its bodies start with Fly's proxy error codes (`PR04`,
 `PM03`, `PC01`, …).
 

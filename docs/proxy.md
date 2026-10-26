@@ -82,6 +82,7 @@ the statuses):
 ## Not modeled
 
 TLS and HTTPS redirects, TCP services, `concurrency` limits and the
-soft-limit excess-capacity rule, `fly-replay`, the primary region (the
-`min_machines_running` floor counts the whole app), and private (Flycast)
-routing.
+soft-limit excess-capacity rule (for an app with one machine it stops the
+same machines as the idle period; see [fidelity](fidelity.md#fly-proxy)),
+`fly-replay`, the primary region (the `min_machines_running` floor counts the
+whole app), and private (Flycast) routing.
