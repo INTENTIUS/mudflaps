@@ -143,6 +143,17 @@ The spec gives the create response as `{id, created_at}`; mudflaps answers with
 the whole App, which carries the `id` and is what fly-go decodes it into.
 `created_at` is not modeled.
 
+## Volumes
+
+A volume's `attached_machine_id` follows the `config.mounts` of the machines
+in its app: creating or updating a machine that mounts a free volume (by its
+`volume` id) attaches it, an update that drops the mount releases it, and the
+volume is released once the machine is destroyed and reaped. A machine that
+mounts a volume another machine holds does not take it over, and a mount that
+names no volume of the app is ignored; real Fly rejects both requests, which
+mudflaps does not model yet. Deleting an attached volume is not refused
+either.
+
 ## Secrets
 
 Secrets are apply-only: mudflaps keeps a digest, never the value, so no read

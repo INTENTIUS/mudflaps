@@ -213,6 +213,7 @@ func (s *Store) CreateMachine(app string, m flaps.Machine) (flaps.Machine, error
 	}
 	stored := cloneMachine(&m)
 	e.machines[m.ID] = stored
+	e.syncAttachments(stored)
 	return *cloneMachine(stored), nil
 }
 
@@ -254,6 +255,7 @@ func (s *Store) DeleteMachine(app, id string) error {
 		return ErrMachineNotFound
 	}
 	delete(e.machines, id)
+	e.detachAll(id)
 	return nil
 }
 
@@ -271,7 +273,45 @@ func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (
 	if err := fn(m); err != nil {
 		return flaps.Machine{}, err
 	}
+	s.apps[app].syncAttachments(m)
 	return *cloneMachine(m), nil
+}
+
+// syncAttachments makes the app's volumes' attached_machine_id agree with m's
+// config.mounts: a mounted volume that is free (or already m's) is attached to
+// m, and a volume attached to m that it no longer mounts is released. A volume
+// another machine holds is left with that machine, and a mount naming no
+// volume of the app is ignored. Callers must hold s.mu.
+func (e *appEntry) syncAttachments(m *flaps.Machine) {
+	mounted := map[string]bool{}
+	if m.Config != nil {
+		for _, mt := range m.Config.Mounts {
+			mounted[mt.Volume] = true
+		}
+	}
+	for volID, v := range e.volumes {
+		holder := ""
+		if v.AttachedMachine != nil {
+			holder = *v.AttachedMachine
+		}
+		switch {
+		case mounted[volID] && holder == "":
+			machineID := m.ID
+			v.AttachedMachine = &machineID
+		case !mounted[volID] && holder == m.ID:
+			v.AttachedMachine = nil
+		}
+	}
+}
+
+// detachAll releases every volume attached to the machine. Callers must hold
+// s.mu.
+func (e *appEntry) detachAll(machineID string) {
+	for _, v := range e.volumes {
+		if v.AttachedMachine != nil && *v.AttachedMachine == machineID {
+			v.AttachedMachine = nil
+		}
+	}
 }
 
 // lookup finds a machine without locking; callers must hold s.mu.

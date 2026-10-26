@@ -55,6 +55,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   dropped on decode, so a deployed config looked drifted on every read. They
   are now kept verbatim on the object they belong to and echoed by create,
   get, list, org list and update; an update still replaces the config whole.
+- A volume's `attached_machine_id` was always `null`. It now follows the
+  `config.mounts` of the app's machines: set when a machine that mounts the
+  volume is created or updated, cleared when the mount is dropped or the
+  machine is destroyed.
 
 ## [0.5.0] - 2026-07-16
 

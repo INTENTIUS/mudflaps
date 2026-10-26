@@ -65,3 +65,69 @@ func TestMachineConfigExtraIsNotAliased(t *testing.T) {
 		t.Fatalf("stored config was mutated through a copy\n got: %s\nwant: %s", gotJSON, wantJSON)
 	}
 }
+
+// TestVolumeAttachmentFollowsMounts: a volume's attached_machine_id follows the
+// mounts of the machine that holds it, through create, update and removal.
+func TestVolumeAttachmentFollowsMounts(t *testing.T) {
+	s := New()
+	if _, err := s.CreateApp(flaps.App{Name: "demo"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	for _, id := range []string{"vol_a", "vol_b"} {
+		if _, err := s.CreateVolume("demo", flaps.Volume{ID: id}); err != nil {
+			t.Fatalf("CreateVolume: %v", err)
+		}
+	}
+	holder := func(volID string) string {
+		t.Helper()
+		v, err := s.GetVolume("demo", volID)
+		if err != nil {
+			t.Fatalf("GetVolume: %v", err)
+		}
+		if v.AttachedMachine == nil {
+			return ""
+		}
+		return *v.AttachedMachine
+	}
+	mounting := func(vols ...string) *flaps.MachineConfig {
+		c := &flaps.MachineConfig{Image: "nginx"}
+		for _, v := range vols {
+			c.Mounts = append(c.Mounts, flaps.MachineMount{Volume: v, Path: "/" + v})
+		}
+		return c
+	}
+
+	if _, err := s.CreateMachine("demo", flaps.Machine{ID: "m1", Config: mounting("vol_a", "vol_missing")}); err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	if holder("vol_a") != "m1" || holder("vol_b") != "" {
+		t.Fatalf("after create: vol_a=%q vol_b=%q, want m1 and free", holder("vol_a"), holder("vol_b"))
+	}
+
+	// An update that swaps the mount moves the attachment.
+	if _, err := s.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.Config = mounting("vol_b")
+		return nil
+	}); err != nil {
+		t.Fatalf("UpdateMachine: %v", err)
+	}
+	if holder("vol_a") != "" || holder("vol_b") != "m1" {
+		t.Fatalf("after update: vol_a=%q vol_b=%q, want free and m1", holder("vol_a"), holder("vol_b"))
+	}
+
+	// A second machine mounting a held volume does not take it over.
+	if _, err := s.CreateMachine("demo", flaps.Machine{ID: "m2", Config: mounting("vol_b")}); err != nil {
+		t.Fatalf("CreateMachine m2: %v", err)
+	}
+	if holder("vol_b") != "m1" {
+		t.Fatalf("vol_b holder = %q, want m1 to keep it", holder("vol_b"))
+	}
+
+	// Removing the machine releases its volumes.
+	if err := s.DeleteMachine("demo", "m1"); err != nil {
+		t.Fatalf("DeleteMachine: %v", err)
+	}
+	if holder("vol_b") != "" {
+		t.Fatalf("vol_b holder after removing m1 = %q, want free", holder("vol_b"))
+	}
+}
