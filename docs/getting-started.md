@@ -34,9 +34,11 @@ mudflaps -backend memory
 MUDFLAPS_BACKEND=memory mudflaps
 ```
 
-`memory` is the default and currently the only backend: nothing runs behind a
-machine, states advance on short timers, and `exec`/`ps`/`signal` answer
-deterministically. An unknown name stops mudflaps at startup with the list of
+`memory` is the default: nothing runs behind a machine, states advance on short
+timers, and `exec`/`ps`/`signal` answer deterministically. `docker` runs each
+machine as a real container on a Docker Engine; see
+[The docker backend](docker-backend.md) for its configuration and how to run it
+in a container. An unknown name stops mudflaps at startup with the list of
 available backends.
 
 ## Point a client at it

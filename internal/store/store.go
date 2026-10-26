@@ -41,6 +41,7 @@ type VolumeHeldError struct {
 	MachineID string
 }
 
+// Error names the volume and the machine holding it.
 func (e *VolumeHeldError) Error() string {
 	return "volume " + e.VolumeID + " is attached to machine " + e.MachineID
 }

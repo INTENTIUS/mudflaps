@@ -333,8 +333,9 @@ other resources answer `404`, which the spec leaves implicit.
 
 mudflaps is an API emulator, not a virtualization platform. It does not:
 
-- Run real microVMs or execute container images.
-- Pull, resolve, or validate images beyond storing the reference you send.
+- Run real microVMs. With the default `memory` backend it runs nothing at all
+  and stores the image reference you send; the
+  [docker backend](docker-backend.md) runs each machine as a container.
 - Provide real networking, private IPs that route, or service load balancing.
 - Enforce quotas, billing, regions, or authentication.
 - Persist across restarts; all state is in memory.

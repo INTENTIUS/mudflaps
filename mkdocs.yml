@@ -42,4 +42,5 @@ nav:
   - Getting started: getting-started.md
   - API coverage: api-coverage.md
   - Fidelity: fidelity.md
+  - Docker backend: docker-backend.md
   - Contributing: contributing.md
