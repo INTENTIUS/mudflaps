@@ -1,0 +1,320 @@
+package docker
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/store"
+)
+
+// newMachine stores a machine the way the server does before calling the
+// backend, and returns it.
+func newMachine(t *testing.T, st *store.Store, id string, cfg string, state flaps.MachineState) flaps.Machine {
+	t.Helper()
+	var config flaps.MachineConfig
+	if err := json.Unmarshal([]byte(cfg), &config); err != nil {
+		t.Fatalf("config: %v", err)
+	}
+	m, err := st.CreateMachine("demo", flaps.Machine{
+		ID: id, Name: id, State: state, Region: "fra", InstanceID: "INST" + id, Config: &config,
+		Versions: []flaps.MachineVersion{{InstanceID: "INST" + id, State: state}},
+	})
+	if err != nil {
+		t.Fatalf("CreateMachine: %v", err)
+	}
+	return m
+}
+
+// waitState waits for the backend to settle the machine in want.
+func waitState(t *testing.T, st *store.Store, id string, want flaps.MachineState) flaps.Machine {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		m, err := st.GetMachine("demo", id)
+		if err == nil && m.State == want {
+			return m
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("machine %s: state %q (err %v), want %q", id, m.State, err, want)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func setState(t *testing.T, st *store.Store, id string, state flaps.MachineState) {
+	t.Helper()
+	if _, err := st.UpdateMachine("demo", id, func(m *flaps.Machine) error { m.State = state; return nil }); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCreateBuildsTheContainer(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.pullable["registry.example/app:1"] = true
+	b, st := openBackend(t, fd)
+	t.Cleanup(func() { _ = b.Close() })
+	if _, _, err := st.SetSecret("demo", "DB_PASSWORD", "s3cret", "t"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := st.SetSecret("demo", "CERT", base64.StdEncoding.EncodeToString([]byte("PEM")), "t"); err != nil {
+		t.Fatal(err)
+	}
+	conf := base64.StdEncoding.EncodeToString([]byte("key = 1\n"))
+	newMachine(t, st, "m1", `{
+	  "image": "registry.example/app:1",
+	  "env": {"PORT": "8080", "DB_PASSWORD": "overridden"},
+	  "init": {"entrypoint": ["/bin/app"], "cmd": ["serve", "--port", "8080"]},
+	  "guest": {"cpus": 2, "memory_mb": 512},
+	  "mounts": [{"volume": "vol_data", "path": "/data"}],
+	  "files": [{"guest_path": "/etc/app/app.toml", "raw_value": "`+conf+`", "mode": 384},
+	            {"guest_path": "/etc/ssl/cert.pem", "secret_name": "CERT"}],
+	  "stop_config": {"signal": "SIGTERM", "timeout": "10s"},
+	  "restart": {"policy": "on-failure", "max_retries": 3}
+	}`, flaps.StateCreating)
+
+	b.Create("demo", "m1")
+	m := waitState(t, st, "m1", flaps.StateStarted)
+	if len(m.Events) == 0 || m.Events[0].Type != flaps.EventLaunch || m.Events[0].Status != "started" {
+		t.Fatalf("events = %+v, want launch/started", m.Events)
+	}
+
+	c := fd.container("mf-demo-m1")
+	if c == nil || !c.State.Running {
+		t.Fatalf("container = %+v, want mf-demo-m1 running", c)
+	}
+	if c.Platform != "linux/amd64" || !slices.Contains(fd.callLog(), "POST /images/create") {
+		t.Fatalf("image not pulled for linux/amd64 (platform %q, calls %v)", c.Platform, fd.callLog())
+	}
+	s := c.Spec
+	for _, want := range []string{"PORT=8080", "DB_PASSWORD=s3cret", "FLY_APP_NAME=demo", "FLY_MACHINE_ID=m1", "FLY_REGION=fra", "FLY_VM_MEMORY_MB=512"} {
+		if !slices.Contains(s.Env, want) {
+			t.Fatalf("env %v lacks %s", s.Env, want)
+		}
+	}
+	if !slices.Equal(s.Entrypoint, []string{"/bin/app"}) || !slices.Equal(s.Cmd, []string{"serve", "--port", "8080"}) {
+		t.Fatalf("entrypoint/cmd = %v %v", s.Entrypoint, s.Cmd)
+	}
+	if s.HostConfig.Memory != 512<<20 || s.HostConfig.NanoCPUs != 2e9 {
+		t.Fatalf("resources = %d bytes, %d nanocpus", s.HostConfig.Memory, s.HostConfig.NanoCPUs)
+	}
+	if len(s.HostConfig.Mounts) != 1 || s.HostConfig.Mounts[0] != (Mount{Type: "volume", Source: "mf-demo-vol_data", Target: "/data"}) {
+		t.Fatalf("mounts = %+v", s.HostConfig.Mounts)
+	}
+	if s.StopSignal != "SIGTERM" || s.StopTimeout == nil || *s.StopTimeout != 10 {
+		t.Fatalf("stop signal/timeout = %q/%v", s.StopSignal, s.StopTimeout)
+	}
+	if s.HostConfig.RestartPolicy != (RestartPolicy{Name: "on-failure", MaximumRetryCount: 3}) {
+		t.Fatalf("restart policy = %+v", s.HostConfig.RestartPolicy)
+	}
+	if s.Labels[LabelNamespace] != "test" || s.Labels[LabelApp] != "demo" || s.Labels[LabelMachine] != "m1" || s.Labels[LabelRegion] != "fra" {
+		t.Fatalf("labels = %v", s.Labels)
+	}
+	if s.HostConfig.NetworkMode != "mf-demo" || !slices.Contains(s.NetworkingConfig.EndpointsConfig["mf-demo"].Aliases, "m1.vm.demo.internal") {
+		t.Fatalf("network = %q %+v", s.HostConfig.NetworkMode, s.NetworkingConfig)
+	}
+	if f := c.Files["/etc/app/app.toml"]; string(f.Data) != "key = 1\n" || f.Mode != 0o600 {
+		t.Fatalf("raw_value file = %+v", f)
+	}
+	if f := c.Files["/etc/ssl/cert.pem"]; string(f.Data) != "PEM" {
+		t.Fatalf("secret file = %+v", f)
+	}
+}
+
+func TestCreateWithoutSecrets(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	t.Cleanup(func() { _ = b.Close() })
+	_, _, _ = st.SetSecret("demo", "TOKEN", "x", "t")
+	m := newMachine(t, st, "m1", `{"image": "app:1"}`, flaps.StateCreating)
+	if _, err := st.UpdateMachine("demo", m.ID, func(m *flaps.Machine) error { m.SkipSecrets = true; return nil }); err != nil {
+		t.Fatal(err)
+	}
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	for _, e := range fd.container("mf-demo-m1").Spec.Env {
+		if strings.HasPrefix(e, "TOKEN=") {
+			t.Fatal("skip_secrets machine got the secret")
+		}
+	}
+	if slices.Contains(fd.callLog(), "POST /images/create") {
+		t.Fatal("pulled an image that was present")
+	}
+}
+
+// A pull that fails, the failure-injection sentinel, and a config that
+// cannot be built all settle the machine in failed.
+func TestCreateFailures(t *testing.T) {
+	fd := newFakeDaemon(t)
+	b, st := openBackend(t, fd)
+	t.Cleanup(func() { _ = b.Close() })
+	newMachine(t, st, "pull", `{"image": "nowhere/app:1"}`, flaps.StateCreating)
+	newMachine(t, st, "sentinel", `{"image": "mudflaps/unpullable"}`, flaps.StateCreating)
+	newMachine(t, st, "badfile", `{"image": "nowhere/app:1", "files": [{"guest_path": "relative", "raw_value": "eA=="}]}`, flaps.StateCreating)
+	for _, id := range []string{"pull", "sentinel", "badfile"} {
+		b.Create("demo", id)
+		m := waitState(t, st, id, flaps.StateFailed)
+		if m.Events[0].Type != flaps.EventLaunch || m.Events[0].Status != "failed" {
+			t.Fatalf("%s events = %+v", id, m.Events)
+		}
+	}
+	for _, c := range fd.callLog() {
+		if strings.Contains(c, "mudflaps/unpullable") {
+			t.Fatal("the sentinel image was looked up on the daemon")
+		}
+	}
+}
+
+func TestLifecycle(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	fd.images["app:2"] = true
+	b, st := openBackend(t, fd)
+	t.Cleanup(func() { _ = b.Close() })
+
+	// skip_launch: no container until the first start.
+	newMachine(t, st, "m1", `{"image": "app:1", "stop_config": {"signal": "SIGINT", "timeout": "3s"}}`, flaps.StateCreated)
+	if fd.container("mf-demo-m1") != nil {
+		t.Fatal("a skip_launch machine has a container")
+	}
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Start("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	if c := fd.container("mf-demo-m1"); c == nil || !c.State.Running {
+		t.Fatal("start did not create and run the container")
+	}
+
+	setState(t, st, "m1", flaps.StateStopping)
+	b.Stop("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStopped)
+	if c := fd.container("mf-demo-m1"); c.State.Running || c.Spec.StopSignal != "SIGINT" || *c.Spec.StopTimeout != 3 {
+		t.Fatalf("after stop = %+v", c)
+	}
+
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Start("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+
+	setState(t, st, "m1", flaps.StateSuspending)
+	b.Suspend("demo", "m1")
+	waitState(t, st, "m1", flaps.StateSuspended)
+	if !fd.container("mf-demo-m1").State.Paused {
+		t.Fatal("suspend did not pause the container")
+	}
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Start("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	if c := fd.container("mf-demo-m1"); c.State.Paused || !c.State.Running {
+		t.Fatal("start did not resume the suspended container")
+	}
+
+	setState(t, st, "m1", flaps.StateRestarting)
+	b.Restart("demo", "m1")
+	m := waitState(t, st, "m1", flaps.StateStarted)
+	if m.Events[0].Type != flaps.EventRestart {
+		t.Fatalf("events = %+v, want restart first", m.Events)
+	}
+
+	// update: a new container from the new config replaces the old one.
+	oldID := fd.container("mf-demo-m1").ID
+	if _, err := st.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.Config.Image = "app:2"
+		m.State = flaps.StateReplacing
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Update("demo", "m1")
+	m = waitState(t, st, "m1", flaps.StateStarted)
+	c := fd.container("mf-demo-m1")
+	if c.ID == oldID || c.Spec.Image != "app:2" || !c.State.Running || m.Events[0].Type != flaps.EventUpdate {
+		t.Fatalf("after update: container %+v, events %+v", c, m.Events)
+	}
+
+	// destroy removes the container and reaps the machine.
+	setState(t, st, "m1", flaps.StateDestroying)
+	b.Destroy("demo", "m1")
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := st.GetMachine("demo", "m1"); err != nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("destroy did not reap the machine")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if fd.container("mf-demo-m1") != nil {
+		t.Fatal("destroy left the container")
+	}
+}
+
+// Operations on one machine run in the order they were asked for.
+func TestOperationsKeepTheirOrder(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	newMachine(t, st, "m1", `{"image": "app:1"}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	b.Stop("demo", "m1")
+	b.Start("demo", "m1")
+	b.Stop("demo", "m1")
+	if err := b.Close(); err != nil { // waits for the queue
+		t.Fatal(err)
+	}
+	m, _ := st.GetMachine("demo", "m1")
+	var types []string
+	for _, ev := range slices.Backward(m.Events) {
+		types = append(types, ev.Type)
+	}
+	if m.State != flaps.StateStopped || !slices.Equal(types, []string{"launch", "stop", "start", "stop"}) {
+		t.Fatalf("state %s, events %v; want stopped after launch, stop, start, stop", m.State, types)
+	}
+}
+
+func TestExecSignalPs(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	t.Cleanup(func() { _ = b.Close() })
+	newMachine(t, st, "m1", `{"image": "app:1", "init": {"cmd": ["serve"]}}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	ctx := t.Context()
+
+	res, err := b.Exec(ctx, "demo", "m1", flaps.MachineExecRequest{Command: []string{"false", "--stderr"}})
+	if err != nil || res.ExitCode != 1 || res.Stdout != "ran: false --stderr\n" || res.Stderr != "to stderr\n" {
+		t.Fatalf("Exec = %+v, %v", res, err)
+	}
+	res, err = b.Exec(ctx, "demo", "m1", flaps.MachineExecRequest{Cmd: "ls -l /"})
+	if err != nil || res.Stdout != "ran: ls -l /\n" || res.ExitCode != 0 {
+		t.Fatalf("Exec with cmd = %+v, %v", res, err)
+	}
+	if _, err := b.Exec(ctx, "demo", "m1", flaps.MachineExecRequest{Cmd: "cat", Stdin: "x"}); err == nil {
+		t.Fatal("Exec with stdin succeeded")
+	}
+
+	if err := b.Signal(ctx, "demo", "m1", "SIGHUP"); err != nil {
+		t.Fatalf("Signal: %v", err)
+	}
+	if got := fd.container("mf-demo-m1").Signals; !slices.Equal(got, []string{"SIGHUP"}) {
+		t.Fatalf("signals = %v", got)
+	}
+
+	procs, err := b.Ps(ctx, "demo", "m1")
+	if err != nil || len(procs) != 1 || procs[0].PID != 4242 || procs[0].Command != "serve" {
+		t.Fatalf("Ps = %+v, %v", procs, err)
+	}
+
+	setState(t, st, "m1", flaps.StateStopping)
+	b.Stop("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStopped)
+	if _, err := b.Exec(ctx, "demo", "m1", flaps.MachineExecRequest{Cmd: "ls"}); err == nil {
+		t.Fatal("Exec in a stopped machine succeeded")
+	}
+}

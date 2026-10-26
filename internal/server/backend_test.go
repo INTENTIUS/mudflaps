@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/intentius/mudflaps/internal/backend"
+	"github.com/intentius/mudflaps/internal/backend/docker"
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/machine"
@@ -318,5 +320,23 @@ func TestBackendFailuresAnswer500(t *testing.T) {
 	}
 	if code, _ := h.do(http.MethodGet, base, nil, nil); code != http.StatusOK {
 		t.Fatalf("GET machine after failed app delete = %d, want 200", code)
+	}
+}
+
+// TestOpenDockerNeedsADaemon: selecting the docker backend fails at once when
+// the daemon does not answer, so mudflaps exits instead of serving.
+func TestOpenDockerNeedsADaemon(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	_, err = Open(Options{Backend: backend.Docker, Docker: docker.Config{Host: "tcp://" + addr}})
+	if err == nil || !strings.Contains(err.Error(), "docker") {
+		t.Fatalf("Open(docker) without a daemon = %v, want a docker error", err)
+	}
+	if !slices.Contains(BackendNames(), backend.Docker) {
+		t.Fatalf("BackendNames() = %v, want docker listed", BackendNames())
 	}
 }

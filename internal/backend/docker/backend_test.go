@@ -25,7 +25,7 @@ func openBackend(t *testing.T, fd *fakeDaemon) (*Backend, *store.Store) {
 	if _, err := st.CreateApp(flaps.App{Name: "demo", Organization: flaps.AppOrganizationInfo{Slug: "personal"}}); err != nil {
 		t.Fatal(err)
 	}
-	b, err := Open(t.Context(), testConfig(fd), st, nil)
+	b, err := Open(t.Context(), testConfig(fd), st, nil, nil)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
@@ -35,9 +35,7 @@ func openBackend(t *testing.T, fd *fakeDaemon) (*Backend, *store.Store) {
 func TestOpenValidatesAndConnects(t *testing.T) {
 	fd := newFakeDaemon(t)
 	for _, mutate := range []func(*Config){
-		func(c *Config) { c.Prefix = "" },
 		func(c *Config) { c.Prefix = "-bad" },
-		func(c *Config) { c.Namespace = "" },
 		func(c *Config) { c.Namespace = "has space" },
 		func(c *Config) { c.Platform = "amd64" },
 		func(c *Config) { c.Host = "ftp://nope" },
@@ -45,11 +43,11 @@ func TestOpenValidatesAndConnects(t *testing.T) {
 	} {
 		cfg := testConfig(fd)
 		mutate(&cfg)
-		if _, err := Open(t.Context(), cfg, store.New(), nil); err == nil {
+		if _, err := Open(t.Context(), cfg, store.New(), nil, nil); err == nil {
 			t.Fatalf("Open(%+v) succeeded", cfg)
 		}
 	}
-	if _, err := Open(t.Context(), testConfig(fd), store.New(), nil); err != nil {
+	if _, err := Open(t.Context(), testConfig(fd), store.New(), nil, nil); err != nil {
 		t.Fatalf("Open with a good config: %v", err)
 	}
 }
@@ -71,7 +69,7 @@ func TestOpenRefusesLeftovers(t *testing.T) {
 	_ = cl.CreateVolume(ctx, "unlabeled", nil)
 	_, _ = cl.CreateContainer(ctx, "someone-else", "", ContainerSpec{Image: "app:1"})
 
-	_, err := Open(ctx, testConfig(fd), store.New(), nil)
+	_, err := Open(ctx, testConfig(fd), store.New(), nil, nil)
 	if err == nil {
 		t.Fatal("Open succeeded with leftovers in its namespace")
 	}
@@ -89,7 +87,7 @@ func TestOpenRefusesLeftovers(t *testing.T) {
 
 	cfg := testConfig(fd)
 	cfg.Clean = true
-	if _, err := Open(ctx, cfg, store.New(), nil); err != nil {
+	if _, err := Open(ctx, cfg, store.New(), nil, nil); err != nil {
 		t.Fatalf("Open with Clean: %v", err)
 	}
 	if fd.container("mf-old-m1") != nil {

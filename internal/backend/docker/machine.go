@@ -1,0 +1,367 @@
+package docker
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/id"
+	"github.com/intentius/mudflaps/internal/store"
+)
+
+// defaultExecTimeout bounds an exec whose request sets no timeout.
+const defaultExecTimeout = 30 * time.Second
+
+// serial runs jobs one at a time per key, in the order they were queued, each
+// key on its own goroutine: operations on one machine never overlap, while
+// different machines proceed in parallel.
+type serial struct {
+	mu     sync.Mutex
+	queues map[string][]func()
+	wg     sync.WaitGroup
+}
+
+func (s *serial) run(key string, job func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.queues == nil {
+		s.queues = map[string][]func(){}
+	}
+	jobs, running := s.queues[key]
+	s.queues[key] = append(jobs, job)
+	if running {
+		return
+	}
+	s.wg.Add(1)
+	go s.drain(key)
+}
+
+func (s *serial) drain(key string) {
+	defer s.wg.Done()
+	for {
+		s.mu.Lock()
+		jobs := s.queues[key]
+		if len(jobs) == 0 {
+			delete(s.queues, key)
+			s.mu.Unlock()
+			return
+		}
+		job := jobs[0]
+		s.queues[key] = jobs[1:]
+		s.mu.Unlock()
+		job()
+	}
+}
+
+// machineKey identifies a machine's queue.
+func machineKey(app, machineID string) string { return app + "/" + machineID }
+
+// enqueue runs op for a machine on its queue, with the backend's context.
+func (b *Backend) enqueue(app, machineID, what string, op func(ctx context.Context) error) {
+	b.jobs.run(machineKey(app, machineID), func() {
+		if err := op(b.ctx); err != nil && b.ctx.Err() == nil {
+			b.log.Warn("docker machine operation failed", "op", what, "app", app, "machine", machineID, "err", err)
+		}
+	})
+}
+
+// settle moves the machine to state and records the event; a machine that is
+// gone from the store (destroyed, app deleted) is a quiet cancellation.
+func (b *Backend) settle(app, machineID string, state flaps.MachineState, eventType string) {
+	err := b.store.SetMachineState(app, machineID, state, flaps.MachineEvent{
+		ID:        id.Instance(),
+		Type:      eventType,
+		Source:    flaps.EventSourceFlyd,
+		Timestamp: b.clk.Now().UnixMilli(),
+	})
+	if err != nil && !errors.Is(err, store.ErrMachineNotFound) && !errors.Is(err, store.ErrAppNotFound) {
+		b.log.Warn("docker settle failed", "app", app, "machine", machineID, "state", state, "err", err)
+	}
+}
+
+// settleFromContainer settles the machine on whatever state its container is
+// actually in: the fallback when an operation fails part way.
+func (b *Backend) settleFromContainer(ctx context.Context, app, machineID, eventType string) {
+	state := flaps.StateStopped
+	in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+	switch {
+	case err != nil:
+	case in.State.Paused:
+		state = flaps.StateSuspended
+	case in.State.Running:
+		state = flaps.StateStarted
+	}
+	b.settle(app, machineID, state, eventType)
+}
+
+// ---- lifecycle ----
+
+// Create builds the machine's container — pulling its image when missing —
+// and boots it. A pull or create failure, or the UnpullableImage sentinel,
+// settles the machine in failed.
+func (b *Backend) Create(app, machineID string) {
+	b.enqueue(app, machineID, "create", func(ctx context.Context) error {
+		return b.boot(ctx, app, machineID, flaps.EventLaunch)
+	})
+}
+
+// Start boots a stopped machine (creating its container if it has none, as
+// after skip_launch) or resumes a suspended one.
+func (b *Backend) Start(app, machineID string) {
+	b.enqueue(app, machineID, "start", func(ctx context.Context) error {
+		in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+		switch {
+		case IsNotFound(err):
+			return b.boot(ctx, app, machineID, flaps.EventStart)
+		case err != nil:
+			b.settle(app, machineID, flaps.StateFailed, flaps.EventStart)
+			return err
+		case in.State.Paused:
+			if err := b.client.UnpauseContainer(ctx, in.ID); err != nil {
+				b.settleFromContainer(ctx, app, machineID, flaps.EventStart)
+				return err
+			}
+		default:
+			if err := b.client.StartContainer(ctx, in.ID); err != nil {
+				b.settle(app, machineID, flaps.StateFailed, flaps.EventStart)
+				return err
+			}
+		}
+		b.settle(app, machineID, flaps.StateStarted, flaps.EventStart)
+		return nil
+	})
+}
+
+// Stop stops the container with the signal and timeout of config.stop_config
+// (the container's own, set at creation) and settles in stopped.
+func (b *Backend) Stop(app, machineID string) {
+	b.enqueue(app, machineID, "stop", func(ctx context.Context) error {
+		err := b.client.StopContainer(ctx, b.containerName(app, machineID), "", nil)
+		if err != nil && !IsNotFound(err) {
+			b.settleFromContainer(ctx, app, machineID, flaps.EventStop)
+			return err
+		}
+		b.settle(app, machineID, flaps.StateStopped, flaps.EventStop)
+		return nil
+	})
+}
+
+// Restart stops and starts the container.
+func (b *Backend) Restart(app, machineID string) {
+	b.enqueue(app, machineID, "restart", func(ctx context.Context) error {
+		err := b.client.RestartContainer(ctx, b.containerName(app, machineID), "", nil)
+		if IsNotFound(err) {
+			return b.boot(ctx, app, machineID, flaps.EventRestart)
+		}
+		if err != nil {
+			b.settleFromContainer(ctx, app, machineID, flaps.EventRestart)
+			return err
+		}
+		b.settle(app, machineID, flaps.StateStarted, flaps.EventRestart)
+		return nil
+	})
+}
+
+// Suspend pauses the container (docker pause); Start resumes it.
+func (b *Backend) Suspend(app, machineID string) {
+	b.enqueue(app, machineID, "suspend", func(ctx context.Context) error {
+		if err := b.client.PauseContainer(ctx, b.containerName(app, machineID)); err != nil {
+			b.settleFromContainer(ctx, app, machineID, flaps.EventSuspend)
+			return err
+		}
+		b.settle(app, machineID, flaps.StateSuspended, flaps.EventSuspend)
+		return nil
+	})
+}
+
+// Update replaces the container with one built from the new config: the old
+// one is stopped as config.stop_config says and removed, its named volumes
+// stay, and the new one boots on them.
+func (b *Backend) Update(app, machineID string) {
+	b.enqueue(app, machineID, "update", func(ctx context.Context) error {
+		name := b.containerName(app, machineID)
+		if err := b.client.StopContainer(ctx, name, "", nil); err != nil && !IsNotFound(err) {
+			b.log.Warn("docker update: stop of the old container failed", "app", app, "machine", machineID, "err", err)
+		}
+		if err := b.client.RemoveContainer(ctx, name, true); err != nil && !IsNotFound(err) {
+			b.settle(app, machineID, flaps.StateFailed, flaps.EventUpdate)
+			return err
+		}
+		return b.boot(ctx, app, machineID, flaps.EventUpdate)
+	})
+}
+
+// Destroy removes the container, forcibly, and then the machine from the
+// store, as the memory backend reaps it.
+func (b *Backend) Destroy(app, machineID string) {
+	b.enqueue(app, machineID, "destroy", func(ctx context.Context) error {
+		err := b.client.RemoveContainer(ctx, b.containerName(app, machineID), true)
+		if err != nil && !IsNotFound(err) {
+			return err
+		}
+		if err := b.store.DeleteMachine(app, machineID); err != nil &&
+			!errors.Is(err, store.ErrMachineNotFound) && !errors.Is(err, store.ErrAppNotFound) {
+			return err
+		}
+		return nil
+	})
+}
+
+// boot creates the machine's container from its current record and starts
+// it, settling in started — or in failed when that is not possible.
+func (b *Backend) boot(ctx context.Context, app, machineID, eventType string) error {
+	m, err := b.store.GetMachine(app, machineID)
+	if err != nil {
+		return nil // gone: nothing to boot
+	}
+	if m.Config.FailsToBoot() {
+		// The failure-injection sentinel fails like a pull would, without
+		// asking a registry.
+		b.settle(app, machineID, flaps.StateFailed, eventType)
+		return nil
+	}
+	if err := b.bootContainer(ctx, app, m); err != nil {
+		b.settle(app, machineID, flaps.StateFailed, eventType)
+		return err
+	}
+	b.settle(app, machineID, flaps.StateStarted, eventType)
+	return nil
+}
+
+func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine) error {
+	var secrets map[string]string
+	if !m.SkipSecrets {
+		var err error
+		if secrets, _, err = b.store.SecretValues(app); err != nil {
+			return err
+		}
+	}
+	plan, err := b.plan(app, m, secrets)
+	if err != nil {
+		return err
+	}
+	if err := b.ensureImage(ctx, plan.spec.Image); err != nil {
+		return err
+	}
+	cid, err := b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
+	if IsConflict(err) {
+		// A container of this machine survived an earlier attempt: replace it.
+		if err := b.client.RemoveContainer(ctx, plan.name, true); err != nil && !IsNotFound(err) {
+			return err
+		}
+		cid, err = b.client.CreateContainer(ctx, plan.name, b.cfg.Platform, plan.spec)
+	}
+	if err != nil {
+		return err
+	}
+	if len(plan.files) > 0 {
+		archive, err := tarFiles(plan.files)
+		if err != nil {
+			return err
+		}
+		if err := b.client.CopyToContainer(ctx, cid, "/", archive); err != nil {
+			return fmt.Errorf("config.files: %w", err)
+		}
+	}
+	return b.client.StartContainer(ctx, cid)
+}
+
+// ensureImage pulls the image for the configured platform unless it is
+// already present.
+func (b *Backend) ensureImage(ctx context.Context, ref string) error {
+	ok, err := b.client.ImageExists(ctx, ref)
+	if err != nil || ok {
+		return err
+	}
+	return b.client.PullImage(ctx, ref, b.cfg.Platform)
+}
+
+// ---- exec, signal, ps ----
+
+// Exec runs the command in the machine's running container and returns its
+// output and exit code. The deprecated single-string cmd is split on spaces.
+// stdin is not supported; the request's timeout (default 30s) bounds the run.
+func (b *Backend) Exec(ctx context.Context, app, machineID string, req flaps.MachineExecRequest) (flaps.ExecResponse, error) {
+	if req.Stdin != "" {
+		return flaps.ExecResponse{}, errors.New("exec with stdin is not supported by the docker backend")
+	}
+	cmd := req.Command
+	if len(cmd) == 0 {
+		cmd = strings.Fields(req.Cmd)
+	}
+	timeout := defaultExecTimeout
+	if req.Timeout > 0 {
+		timeout = time.Duration(req.Timeout) * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	execID, err := b.client.ExecCreate(ctx, b.containerName(app, machineID), cmd)
+	if err != nil {
+		return flaps.ExecResponse{}, err
+	}
+	stdout, stderr, err := b.client.ExecStart(ctx, execID)
+	if err != nil {
+		if ctx.Err() != nil {
+			return flaps.ExecResponse{}, fmt.Errorf("exec timed out after %s", timeout)
+		}
+		return flaps.ExecResponse{}, err
+	}
+	in, err := b.client.InspectExec(ctx, execID)
+	if err != nil {
+		return flaps.ExecResponse{}, err
+	}
+	return flaps.ExecResponse{ExitCode: in.ExitCode, Stdout: string(stdout), Stderr: string(stderr)}, nil
+}
+
+// Signal sends the signal to the container's main process.
+func (b *Backend) Signal(ctx context.Context, app, machineID, signal string) error {
+	return b.client.KillContainer(ctx, b.containerName(app, machineID), signal)
+}
+
+// Ps lists the container's processes from docker top.
+func (b *Backend) Ps(ctx context.Context, app, machineID string) ([]flaps.ProcessStat, error) {
+	top, err := b.client.TopContainer(ctx, b.containerName(app, machineID), "-o pid,rss,args")
+	if err != nil {
+		return nil, err
+	}
+	col := func(names ...string) int {
+		for i, t := range top.Titles {
+			for _, n := range names {
+				if strings.EqualFold(t, n) {
+					return i
+				}
+			}
+		}
+		return -1
+	}
+	pidCol, rssCol, cmdCol := col("PID"), col("RSS"), col("COMMAND", "CMD")
+	out := []flaps.ProcessStat{}
+	for _, row := range top.Processes {
+		p := flaps.ProcessStat{Directory: "/", ListenSockets: []flaps.ListenSocket{}}
+		if pidCol >= 0 && pidCol < len(row) {
+			p.PID, _ = strconv.Atoi(row[pidCol])
+		}
+		if rssCol >= 0 && rssCol < len(row) {
+			kb, _ := strconv.Atoi(row[rssCol])
+			p.RSS = kb * 1024
+		}
+		if cmdCol >= 0 && cmdCol < len(row) {
+			p.Command = row[cmdCol]
+		}
+		out = append(out, p)
+	}
+	return out, nil
+}
+
+// Close stops the backend's background work and waits for the operations
+// already queued to finish. Containers, networks and volumes stay.
+func (b *Backend) Close() error {
+	b.cancel()
+	b.jobs.wg.Wait()
+	return nil
+}

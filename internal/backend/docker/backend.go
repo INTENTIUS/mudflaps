@@ -8,12 +8,13 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/intentius/mudflaps/internal/backend"
+	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
-// Name is the backend's name for server.Options.Backend.
-const Name = "docker"
+var _ backend.Backend = (*Backend)(nil)
 
 // Config configures the docker backend.
 type Config struct {
@@ -72,22 +73,42 @@ type Backend struct {
 	cfg    Config
 	client *Client
 	store  *store.Store
+	clk    clock.Clock
 	log    *slog.Logger
+
+	// ctx bounds the background work; Close cancels it.
+	ctx    context.Context
+	cancel context.CancelFunc
+	jobs   serial
 }
 
 // Open connects to the daemon, negotiates the API version and checks the
 // namespace for resources left by an earlier run: since the store lives in
 // memory and the daemon's resources do not, it refuses to start while any
-// exist, unless cfg.Clean asks to remove them first.
-func Open(ctx context.Context, cfg Config, st *store.Store, log *slog.Logger) (*Backend, error) {
+// exist, unless cfg.Clean asks to remove them first. Empty fields of cfg take
+// DefaultConfig's values; clk stamps machine events (nil: the real clock).
+func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log *slog.Logger) (*Backend, error) {
+	def := DefaultConfig()
 	if cfg.Host == "" {
-		cfg.Host = DefaultHost
+		cfg.Host = def.Host
+	}
+	if cfg.Prefix == "" {
+		cfg.Prefix = def.Prefix
+	}
+	if cfg.Namespace == "" {
+		cfg.Namespace = def.Namespace
+	}
+	if cfg.Platform == "" {
+		cfg.Platform = def.Platform
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
+	}
+	if clk == nil {
+		clk = clock.Real()
 	}
 	client, err := NewClient(cfg.Host)
 	if err != nil {
@@ -97,10 +118,11 @@ func Open(ctx context.Context, cfg Config, st *store.Store, log *slog.Logger) (*
 	if err != nil {
 		return nil, err
 	}
-	b := &Backend{cfg: cfg, client: client, store: st, log: log}
+	b := &Backend{cfg: cfg, client: client, store: st, clk: clk, log: log}
 	if err := b.checkLeftovers(ctx); err != nil {
 		return nil, err
 	}
+	b.ctx, b.cancel = context.WithCancel(context.Background())
 	log.Info("docker backend ready", "host", cfg.Host, "engine", v.Version, "api", client.APIVersion(),
 		"namespace", cfg.Namespace, "prefix", cfg.Prefix)
 	return b, nil

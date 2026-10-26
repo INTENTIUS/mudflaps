@@ -27,8 +27,13 @@ import (
 	"github.com/intentius/mudflaps/internal/flaps"
 )
 
-// Memory names the in-memory backend, the default.
-const Memory = "memory"
+// The backends' names, for server.Options.Backend.
+const (
+	// Memory names the in-memory backend, the default.
+	Memory = "memory"
+	// Docker names the backend that runs machines as Docker containers.
+	Docker = "docker"
+)
 
 // Backend realizes machine lifecycle operations and the resources around them.
 // Methods are called concurrently from request handlers and must be safe for

@@ -12,11 +12,13 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
 
 	"github.com/intentius/mudflaps/internal/backend"
+	"github.com/intentius/mudflaps/internal/backend/docker"
 	"github.com/intentius/mudflaps/internal/server"
 )
 
@@ -37,6 +39,17 @@ func run() error {
 	addr := flag.String("addr", envOr("MUDFLAPS_ADDR", defaultAddr), "address to listen on (host:port)")
 	backendName := flag.String("backend", envOr("MUDFLAPS_BACKEND", backend.Memory),
 		"machine backend: "+strings.Join(server.BackendNames(), ", "))
+	dockerDefaults := docker.DefaultConfig()
+	dockerHost := flag.String("docker-host", envOr("MUDFLAPS_DOCKER_HOST", dockerDefaults.Host),
+		"docker backend: Docker Engine endpoint (unix://, tcp:// or http://)")
+	dockerPrefix := flag.String("docker-prefix", envOr("MUDFLAPS_DOCKER_PREFIX", dockerDefaults.Prefix),
+		"docker backend: prefix of every network, container and volume name")
+	dockerNamespace := flag.String("docker-namespace", envOr("MUDFLAPS_DOCKER_NAMESPACE", dockerDefaults.Namespace),
+		"docker backend: namespace label; only resources carrying it are touched")
+	dockerPlatform := flag.String("docker-platform", envOr("MUDFLAPS_DOCKER_PLATFORM", dockerDefaults.Platform),
+		"docker backend: platform images are pulled and run for (os/arch)")
+	dockerClean := flag.Bool("docker-clean", envBool("MUDFLAPS_DOCKER_CLEAN"),
+		"docker backend: remove the namespace's leftover resources at startup instead of refusing to start")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -48,7 +61,18 @@ func run() error {
 		return nil
 	}
 
-	srv, err := server.Open(server.Options{Version: version, Logger: logger, Backend: *backendName})
+	srv, err := server.Open(server.Options{
+		Version: version,
+		Logger:  logger,
+		Backend: *backendName,
+		Docker: docker.Config{
+			Host:      *dockerHost,
+			Prefix:    *dockerPrefix,
+			Namespace: *dockerNamespace,
+			Platform:  *dockerPlatform,
+			Clean:     *dockerClean,
+		},
+	})
 	if err != nil {
 		return err
 	}
@@ -97,8 +121,18 @@ func run() error {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		return err
 	}
+	if err := srv.Close(); err != nil {
+		return err
+	}
 	logger.Info("mudflaps stopped cleanly")
 	return nil
+}
+
+// envBool reads a boolean environment variable ("1", "true", …); unset or
+// unparsable is false.
+func envBool(key string) bool {
+	v, err := strconv.ParseBool(os.Getenv(key))
+	return err == nil && v
 }
 
 func envOr(key, fallback string) string {

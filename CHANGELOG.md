@@ -52,6 +52,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `status`.
 - `min_secrets_version` and `skip_secrets` on machine create and update; a
   `min_secrets_version` newer than the app's secrets version answers `412`.
+- The `docker` backend (`-backend docker` / `MUDFLAPS_BACKEND=docker`): machines
+  run as real containers on a Docker Engine, driven through its HTTP API with
+  the standard library. Apps are bridge networks, volumes are Docker volumes;
+  a machine's image (pulled for `linux/amd64` when missing), `env` plus the
+  app's secrets, `init`, `guest`, `mounts`, `files`, `stop_config` and
+  `restart` shape its container, and create/start/stop/restart/suspend
+  (`docker pause`)/update (container recreated on the same volumes)/destroy,
+  exec, signal and ps act on it. Every resource carries the
+  `MUDFLAPS_DOCKER_PREFIX` name prefix and the `MUDFLAPS_DOCKER_NAMESPACE`
+  label, and only resources with that label are touched; mudflaps exits when
+  the daemon (`MUDFLAPS_DOCKER_HOST`) does not answer, and refuses to start
+  over a namespace's leftovers unless `-docker-clean` removes them.
 
 ### Changed
 
