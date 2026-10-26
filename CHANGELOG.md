@@ -122,6 +122,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The `Dockerfile` pins its base images by digest, as the build arguments
+  `BUILD_IMAGE` and `RUNTIME_IMAGE` (pass others to override them), and drops
+  the `# syntax=` line, so a build fetches no Dockerfile frontend.
 - Error bodies follow the spec: `{"error": "..."}`, with a `status` word only
   for a classified failure instead of the HTTP code as a number (which
   clients such as fly-go, reading `status` as a string, could not decode).
