@@ -18,6 +18,9 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-platform` | `MUDFLAPS_DOCKER_PLATFORM` | `linux/amd64` | Platform images are pulled and containers created for. |
 | `-docker-clean` | `MUDFLAPS_DOCKER_CLEAN=1` | off | Remove the namespace's leftovers at startup instead of refusing to start. |
 | `-docker-clean-on-exit` | `MUDFLAPS_DOCKER_CLEAN_ON_EXIT=1` | off | Remove all of the namespace's resources when mudflaps stops. |
+| `-docker-self` | `MUDFLAPS_DOCKER_SELF` | detected | The container mudflaps runs in (ID or name). |
+| `-flyapi-dir` | `MUDFLAPS_FLYAPI_DIR` | temp dir; `/var/lib/mudflaps/flyapi` in the image | Where the machines' `/.fly/api` sockets live. |
+| `-flyapi-volume` | `MUDFLAPS_FLYAPI_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_FLYAPI_DIR`. |
 
 mudflaps negotiates the Engine API version (it speaks 1.41 to 1.47) and exits
 at once when the daemon does not answer.
@@ -98,6 +101,40 @@ mudflaps asked for are not mistaken for exits.
 A volume's size is a record only (Docker volumes have none), so `extend` changes
 the record; deleting a volume removes the Docker volume.
 
+## Reaching the machines
+
+`MachineAddr` — what the [proxy](proxy.md) uses — is the container's IP on its
+app's bridge network. From the host that address is reachable directly (on
+Linux). When mudflaps itself runs in a container, it joins every app's network
+as the app is created and leaves it before the network is removed. It knows
+its own container from `MUDFLAPS_DOCKER_SELF`, or finds it on its own from
+`/proc/self/mountinfo` (Docker bind-mounts `/etc/hostname` from the container's
+directory).
+
+## /.fly/api
+
+Each machine gets the socket Fly gives it: `/.fly/api`, an HTTP server on a
+Unix socket that speaks the Machines API — restricted to the machine's own
+app (`/v1/apps/<app>` and below; anything else answers `403`).
+`FLY_APP_NAME` and `FLY_MACHINE_ID` say which machine it is:
+
+```sh
+curl --unix-socket /.fly/api \
+  -X POST "http://flaps/v1/apps/$FLY_APP_NAME/machines/$FLY_MACHINE_ID/suspend"
+```
+
+mudflaps creates the socket in `<dir>/<namespace>/<app>-<machine id>/api`,
+mode `0666` in `0755` directories so a non-root process (say `1000:1000`) can
+use it, and mounts that directory at `/.fly` in the machine:
+
+- mudflaps on the host: a bind mount; `dir` is `MUDFLAPS_FLYAPI_DIR`, by
+  default a directory under the system temp dir;
+- mudflaps in a container: `dir` must be the mount point of a named volume,
+  given as `MUDFLAPS_FLYAPI_VOLUME`, which machines mount with a subpath (Engine
+  API 1.45 or later). The image sets `MUDFLAPS_FLYAPI_DIR=/var/lib/mudflaps/flyapi`
+  and owns that directory as `nonroot`, so a fresh volume mounted there is
+  writable. Without the volume, `/.fly/api` is off (mudflaps says so at start).
+
 ## Running mudflaps in a container
 
 mudflaps needs the daemon's socket. Mount it, and let the image's `nonroot`
@@ -113,21 +150,33 @@ docker run --rm -p 4280:4280 \
 ```
 
 With Compose, put the group in `group_add` (the socket's numeric GID, here read
-from `DOCKER_GID` in the environment or an `.env` file):
+from `DOCKER_GID` in the environment or an `.env` file). A complete setup,
+with the [proxy](proxy.md) and `/.fly/api` (the volume's `name:` keeps Compose
+from prefixing it, so `MUDFLAPS_FLYAPI_VOLUME` can name it):
 
 ```yaml
 services:
   mudflaps:
     image: mudflaps:local
-    ports: ["4280:4280"]
+    ports: ["4280:4280", "8080:8080"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
+      - flyapi:/var/lib/mudflaps/flyapi
     group_add:
       - "${DOCKER_GID}"
     environment:
       MUDFLAPS_BACKEND: docker
       MUDFLAPS_DOCKER_NAMESPACE: dev
+      MUDFLAPS_PROXY_ADDR: ":8080"
+      MUDFLAPS_FLYAPI_VOLUME: mudflaps-flyapi
+      MUDFLAPS_DOCKER_CLEAN_ON_EXIT: "1"
+volumes:
+  flyapi:
+    name: mudflaps-flyapi
 ```
+
+mudflaps finds its own container, joins the apps' networks, and the proxy
+answers on port 8080 (`curl http://<app>.localhost:8080/`).
 
 Without the group, mudflaps exits with `dial unix /var/run/docker.sock:
 connect: permission denied`.
@@ -139,9 +188,8 @@ connect: permission denied`.
 
 ## Not modeled yet
 
-- Fly's proxy: no routing by app name, no `autostart`/`autostop` waking or
-  stopping machines; ports in `services` are not published.
-- The `/.fly/api` socket inside machines.
+- Ports in `services` are not published on the host: traffic comes in through
+  the [proxy](proxy.md), HTTP only.
 - Volume snapshots copy no data; `host_status` is not derived from the daemon
   (it stays injectable through `/_mudflaps/`).
 - `private_ip` is mudflaps' address in the app's `network_cidr`, not the
@@ -154,10 +202,11 @@ The backend's integration tests run against the local daemon, behind a build
 tag so that `go test ./...` does not need Docker:
 
 ```sh
-just test-docker   # go test -tags docker -count=1 -run Integration ./internal/backend/docker/
+just test-docker   # go test -tags docker -count=1 -run Integration ./internal/backend/docker/ ./internal/server/
 ```
 
 They build their workload image `FROM scratch` from
-`internal/backend/docker/testdata/machine` (nothing is pulled), use a
-namespace of their own, and fail if any container, network or volume of it is
-left at the end.
+`internal/backend/docker/testdata/machine`, running as `1000:1000` (nothing is
+pulled), use a namespace of their own, and fail if any container, network or
+volume of it is left at the end. The backend's tests drive it directly; the
+server's run the whole stack — API, backend, proxy and `/.fly/api`.

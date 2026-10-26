@@ -43,4 +43,5 @@ nav:
   - API coverage: api-coverage.md
   - Fidelity: fidelity.md
   - Docker backend: docker-backend.md
+  - Fly Proxy: proxy.md
   - Contributing: contributing.md

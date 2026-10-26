@@ -315,6 +315,18 @@ has a certificate replaces it rather than answering `422`. Custom certificates
 (`.../certificates/custom`) and the per-hostname `acme`, `custom` and `check`
 routes are not implemented.
 
+## Fly Proxy
+
+With the docker backend, mudflaps' [proxy](proxy.md) routes HTTP by `Host`,
+autostarts and autostops machines, and sets Fly's request headers. It does not
+simulate TLS: `tls` handlers and `force_https` are ignored and everything is
+plain HTTP (`X-Forwarded-Proto: http`). TCP services, `concurrency` limits,
+`fly-replay` and the primary region are not modeled either; autostop stops a
+machine after a period without traffic rather than by the soft-limit rule, and
+`min_machines_running` counts the whole app. The proxy's error statuses are
+mudflaps' choice; its bodies start with Fly's proxy error codes (`PR04`,
+`PM03`, `PC01`, …).
+
 ## Errors
 
 Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A

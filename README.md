@@ -27,7 +27,8 @@ Testing a Machines-API client, such as an infrastructure-as-code applier, requir
 - `/wait` long-poll that blocks until a target state or returns `408`; the deadline is measured on the injected clock, so timeouts are deterministic in tests.
 - Host-status injection: `PUT /_mudflaps/apps/{app}/machines/{id}/host_status` (and the same for volumes) sets `host_status` to `unknown` or `unreachable`; a machine on such a host answers its config as `incomplete_config`, as flaps does.
 - A `/_mudflaps/health` endpoint that reports the running backend and the implemented paths; the roadmap is currently empty — every documented endpoint mudflaps targets is built.
-- Two backends: `memory` (the default; nothing runs) and `docker`, which runs every machine as a real container on a Docker Engine — real images, `exec`, files, volumes and crashes — through the Engine API, with no Docker SDK.
+- Two backends: `memory` (the default; nothing runs) and `docker`, which runs every machine as a real container on a Docker Engine — real images, `exec`, files, volumes and crashes — through the Engine API, with no Docker SDK. Docker machines get Fly's `/.fly/api` socket.
+- A Fly Proxy (with the docker backend): routes HTTP by `Host` to an app's machines, autostarts and autostops them, streams SSE, uploads and WebSocket. See the [proxy docs](./docs/proxy.md).
 - Single static binary and distroless container image; no runtime dependencies.
 
 ## Quick start

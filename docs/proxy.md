@@ -1,0 +1,87 @@
+# The Fly Proxy
+
+With the [docker backend](docker-backend.md), mudflaps can also play Fly's
+proxy: the front door that routes a request for an app to one of its
+machines, starts a machine when none runs, and stops idle ones. It turns on
+when `MUDFLAPS_PROXY_ADDR` is set.
+
+```sh
+MUDFLAPS_BACKEND=docker MUDFLAPS_PROXY_ADDR=:8080 mudflaps
+curl http://web.localhost:8080/      # app "web"
+```
+
+## Configuration
+
+| Flag | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `-proxy-addr` | `MUDFLAPS_PROXY_ADDR` | off | Address the proxy listens on. |
+| `-proxy-domain` | `MUDFLAPS_PROXY_DOMAIN` | `localhost` | App `<name>` answers on `<name>.<domain>`. |
+| `-proxy-idle` | `MUDFLAPS_PROXY_IDLE` | `5m` | Autostop period (see below). |
+
+The proxy needs a backend that runs machines; with `memory` mudflaps refuses to
+start.
+
+## Routing
+
+The `Host` header picks the app: `<app>.<domain>`, or — as on Fly — any
+hostname with a certificate on an app (`POST .../certificates/acme`). An
+unknown host answers `404`.
+
+A machine is a candidate when its config has an HTTP service — a port with
+the `http` handler, one published on port 80 preferred — and it is not
+cordoned. Requests go round-robin to the started candidates, on the service's
+`internal_port`. Only HTTP is proxied: TLS (`tls` handlers, `force_https`)
+is not simulated, and TCP-only services are not routed.
+
+Requests carry Fly's headers: `Fly-Client-IP`, `X-Forwarded-For` (prior
+value, client, then the proxy's address), `X-Forwarded-Proto: http`,
+`X-Forwarded-Port`, `X-Forwarded-SSL: off`, `Fly-Forwarded-Port`, `Fly-Region`
+(the machine's region) and `Via: 1.1 fly.io`; the app sees the original
+`Host`. Responses get `Via: 1.1 fly.io`.
+
+Bodies stream both ways: server-sent events arrive as they are written, large
+uploads are not buffered, and WebSocket (any `Upgrade`) works. A connection
+with no traffic in either direction for 60 seconds is closed, as on Fly.
+
+## Autostart
+
+When no candidate is started, the proxy wakes one — a machine already
+booting first, then a suspended one (resuming is faster), then a stopped one —
+unless its service sets `autostart: false`. Concurrent requests share a single
+wake: the machine is started once. The proxy then waits, up to 60 seconds,
+for the machine to be `started` and for its port to accept connections, and
+forwards the request. Services that say nothing about autostart are started,
+as Fly does for apps without autostop/autostart settings.
+
+## Autostop
+
+Every `MUDFLAPS_PROXY_IDLE` the proxy runs a pass, like Fly's stop loop that
+runs "every few minutes" — hence the 5-minute default; lower it for quicker
+dev cycles. For each app and region it stops or suspends, per the service's
+`autostop` (`"stop"`/`true`, `"suspend"`), **at most one** started machine
+that has had no traffic for a whole period and none in flight, as long as the
+app keeps more started machines than its `min_machines_running`. A machine is
+stopped between one and two periods after its last request. Services without
+`autostop` (or `"off"`/`false`) are never stopped.
+
+## Errors
+
+The proxy answers in plain text, starting with Fly's proxy error code where
+one fits; the HTTP statuses are mudflaps' choice (Fly documents the codes, not
+the statuses):
+
+| Status | Body | When |
+| --- | --- | --- |
+| 404 | `mudflaps proxy: no app answers for host …` | Unknown host. |
+| 503 | `PR04: no candidate machines found …` | No machine with an HTTP service, or none started and none can be woken. |
+| 503 | `PM03: machine wake timeout …` | A woken machine did not answer in time. |
+| 503 | `PM07: machine state change failed …` | The machine could not be started, or failed. |
+| 502 | `PC01: machine … refused connection on port …` | Nothing listens on the internal port. |
+| 502 | `PM05` / `PU02` | The machine cannot be reached, or the request failed midway. |
+
+## Not modeled
+
+TLS and HTTPS redirects, TCP services, `concurrency` limits and the
+soft-limit excess-capacity rule, `fly-replay`, the primary region (the
+`min_machines_running` floor counts the whole app), and private (Flycast)
+routing.
