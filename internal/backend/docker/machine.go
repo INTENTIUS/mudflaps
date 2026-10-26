@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -381,6 +382,7 @@ func (b *Backend) Close() error {
 	if b.api != nil {
 		b.api.closeAll()
 	}
+	_ = os.RemoveAll(b.dataRoot)
 	if !b.cfg.CleanOnExit {
 		return nil
 	}

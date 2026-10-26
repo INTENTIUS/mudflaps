@@ -36,7 +36,7 @@ func TestFlyAPISocket(t *testing.T) {
 	fd := newFakeDaemon(t)
 	fd.images["app:1"] = true
 	b, st := openBackend(t, fd)
-	sock := filepath.Join(b.cfg.FlyAPIDir, "test", "demo-m1", "api")
+	sock := filepath.Join(b.cfg.DataDir, "test", "flyapi", "demo-m1", "api")
 
 	if _, err := os.Stat(sock); err == nil {
 		t.Fatal("a socket exists before the machine")
@@ -84,7 +84,7 @@ func TestFlyAPISocket(t *testing.T) {
 	if _, err := os.Stat(filepath.Dir(sock)); !os.IsNotExist(err) {
 		t.Fatalf("socket directory after destroy: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(b.cfg.FlyAPIDir, "test")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(b.cfg.DataDir, "test")); !os.IsNotExist(err) {
 		t.Fatalf("namespace directory after Close: %v", err)
 	}
 }
@@ -102,9 +102,7 @@ func TestFlyAPIInAContainer(t *testing.T) {
 		cfg := testConfig(fd)
 		cfg.Self = "mudflaps-self"
 		if withVolume {
-			cfg.FlyAPIVolume = "mudflaps-flyapi"
-		} else {
-			cfg.FlyAPIDir = ""
+			cfg.DataVolume = "mudflaps-data"
 		}
 		st := store.New()
 		if _, err := st.CreateApp(flaps.App{Name: "demo"}); err != nil {
@@ -125,7 +123,7 @@ func TestFlyAPIInAContainer(t *testing.T) {
 			}
 			continue
 		}
-		want := Mount{Type: "volume", Source: "mudflaps-flyapi", Target: "/.fly", VolumeOptions: &VolumeOptions{Subpath: "test/demo-m1"}}
+		want := Mount{Type: "volume", Source: "mudflaps-data", Target: "/.fly", VolumeOptions: &VolumeOptions{Subpath: "test/flyapi/demo-m1"}}
 		if len(mounts) != 1 || mounts[0].Type != want.Type || mounts[0].Source != want.Source ||
 			mounts[0].Target != want.Target || mounts[0].VolumeOptions == nil || *mounts[0].VolumeOptions != *want.VolumeOptions {
 			t.Fatalf("mounts = %+v, want %+v", mounts, want)

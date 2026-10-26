@@ -27,9 +27,10 @@ const subpathAPIVersion = "1.45"
 // of its own under root, mounted into the machine's container. Through it the
 // machine reaches the Machines API, restricted to its own app.
 type flyAPI struct {
-	root   string // <dir>/<namespace>: one directory per machine below it
-	volume string // the named volume holding dir, when mudflaps runs in a container
-	log    func(msg string, args ...any)
+	root    string // one directory per machine below it
+	volume  string // the named volume holding the data dir, when mudflaps runs in a container
+	subpath string // root's path inside that volume
+	log     func(msg string, args ...any)
 
 	mu      sync.Mutex
 	handler http.Handler
@@ -41,43 +42,34 @@ type apiSocket struct {
 	dir string
 }
 
-// setupFlyAPI decides how machines get /.fly/api, or that they do not:
+// setupFlyAPI decides how machines get /.fly/api, or that they do not. The
+// sockets live in <data root>/flyapi/<app>-<id>/api, mounted into machines:
 //
-//   - mudflaps on the host: a bind mount of <dir>/<namespace>/<app>-<id>, dir
-//     defaulting to a directory under the system temp dir;
-//   - mudflaps in a container: the named volume cfg.FlyAPIVolume, which must be
-//     mounted at cfg.FlyAPIDir in mudflaps' own container, mounted into each
-//     machine with a subpath (Engine API 1.45+).
-//
-// It clears what an earlier run left under <dir>/<namespace>.
+//   - mudflaps on the host: a bind mount of the machine's directory;
+//   - mudflaps in a container: the named volume cfg.DataVolume, which must be
+//     mounted at cfg.DataDir in mudflaps' own container, mounted into each
+//     machine with a subpath (Engine API 1.45+). Without it, /.fly/api is off.
 func (b *Backend) setupFlyAPI() error {
-	dir, volume := b.cfg.FlyAPIDir, b.cfg.FlyAPIVolume
+	volume := ""
 	if b.self != "" {
-		if dir == "" || volume == "" {
-			b.log.Warn("/.fly/api is off: mudflaps runs in a container; set MUDFLAPS_FLYAPI_VOLUME and MUDFLAPS_FLYAPI_DIR to the named volume mounted there")
+		if b.cfg.DataDir == "" || b.cfg.DataVolume == "" {
+			b.log.Warn("/.fly/api is off: mudflaps runs in a container; set MUDFLAPS_DATA_VOLUME to the named volume mounted at MUDFLAPS_DATA_DIR")
 			return nil
 		}
 		if compareVersions(b.client.APIVersion(), subpathAPIVersion) < 0 {
 			b.log.Warn("/.fly/api is off: volume subpaths need Engine API " + subpathAPIVersion + ", negotiated " + b.client.APIVersion())
 			return nil
 		}
-	} else {
-		volume = ""
-		if dir == "" {
-			dir = filepath.Join(os.TempDir(), "mudflaps-flyapi")
-		}
+		volume = b.cfg.DataVolume
 	}
-	root := filepath.Join(dir, b.cfg.Namespace)
-	if err := os.RemoveAll(root); err != nil {
-		return fmt.Errorf("/.fly/api: clearing %s: %w", root, err)
-	}
+	root := filepath.Join(b.dataRoot, "flyapi")
 	// 0755 down the path: a machine process of any user must reach its socket.
 	if err := os.MkdirAll(root, 0o755); err != nil {
 		return fmt.Errorf("/.fly/api: %w", err)
 	}
-	_ = os.Chmod(dir, 0o755)
 	_ = os.Chmod(root, 0o755)
-	b.api = &flyAPI{root: root, volume: volume, log: b.log.Debug, sockets: map[string]*apiSocket{}}
+	b.api = &flyAPI{root: root, volume: volume, subpath: b.cfg.Namespace + "/flyapi",
+		log: b.log.Debug, sockets: map[string]*apiSocket{}}
 	return nil
 }
 
@@ -96,10 +88,10 @@ func (b *Backend) SetAPIHandler(h http.Handler) {
 func machineDir(app, machineID string) string { return app + "-" + machineID }
 
 // mount returns how a machine's container mounts its /.fly directory.
-func (a *flyAPI) mount(namespace, app, machineID string) Mount {
+func (a *flyAPI) mount(app, machineID string) Mount {
 	if a.volume != "" {
 		return Mount{Type: "volume", Source: a.volume, Target: flyAPIMountPoint,
-			VolumeOptions: &VolumeOptions{Subpath: namespace + "/" + machineDir(app, machineID)}}
+			VolumeOptions: &VolumeOptions{Subpath: a.subpath + "/" + machineDir(app, machineID)}}
 	}
 	return Mount{Type: "bind", Source: filepath.Join(a.root, machineDir(app, machineID)), Target: flyAPIMountPoint}
 }
@@ -166,7 +158,7 @@ func (a *flyAPI) closeApp(app string) {
 	}
 }
 
-// closeAll closes every socket and removes the namespace's directory.
+// closeAll closes every socket and removes their directory.
 func (a *flyAPI) closeAll() {
 	a.mu.Lock()
 	sockets := a.sockets
@@ -211,6 +203,6 @@ func (b *Backend) ensureFlyAPI(_ context.Context, app, machineID string) (*Mount
 	if err := b.api.open(app, machineID); err != nil {
 		return nil, err
 	}
-	m := b.api.mount(b.cfg.Namespace, app, machineID)
+	m := b.api.mount(app, machineID)
 	return &m, nil
 }

@@ -56,10 +56,10 @@ func run() error {
 		"docker backend: remove all of the namespace's resources when mudflaps stops")
 	dockerSelf := flag.String("docker-self", os.Getenv("MUDFLAPS_DOCKER_SELF"),
 		"docker backend: the container mudflaps runs in (ID or name); detected when empty")
-	flyAPIDir := flag.String("flyapi-dir", os.Getenv("MUDFLAPS_FLYAPI_DIR"),
-		"docker backend: directory for the machines' /.fly/api sockets (in a container: where MUDFLAPS_FLYAPI_VOLUME is mounted)")
-	flyAPIVolume := flag.String("flyapi-volume", os.Getenv("MUDFLAPS_FLYAPI_VOLUME"),
-		"docker backend: named volume holding the /.fly/api directory, when mudflaps runs in a container")
+	dataDir := flag.String("data-dir", os.Getenv("MUDFLAPS_DATA_DIR"),
+		"docker backend: directory for mudflaps' files — /.fly/api sockets, snapshots (in a container: where MUDFLAPS_DATA_VOLUME is mounted)")
+	dataVolume := flag.String("data-volume", os.Getenv("MUDFLAPS_DATA_VOLUME"),
+		"docker backend: named volume holding the data directory, when mudflaps runs in a container")
 	proxyAddr := flag.String("proxy-addr", os.Getenv("MUDFLAPS_PROXY_ADDR"),
 		"Fly Proxy: address to listen on (host:port); off when empty")
 	proxyDomain := flag.String("proxy-domain", envOr("MUDFLAPS_PROXY_DOMAIN", proxy.DefaultDomain),
@@ -88,10 +88,10 @@ func run() error {
 			Platform:  *dockerPlatform,
 			Clean:     *dockerClean,
 
-			CleanOnExit:  *dockerCleanOnExit,
-			Self:         *dockerSelf,
-			FlyAPIDir:    *flyAPIDir,
-			FlyAPIVolume: *flyAPIVolume,
+			CleanOnExit: *dockerCleanOnExit,
+			Self:        *dockerSelf,
+			DataDir:     *dataDir,
+			DataVolume:  *dataVolume,
 		},
 		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle},
 	})

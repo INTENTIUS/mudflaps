@@ -173,7 +173,7 @@ func openReal(t *testing.T) (*Backend, *store.Store) {
 		t.Fatal(err)
 	}
 	cfg := Config{Host: itHost, Prefix: "mfit-" + strings.TrimPrefix(itNamespace, "itest-") + "-", Namespace: itNamespace,
-		Platform: "linux/amd64", FlyAPIDir: t.TempDir()}
+		Platform: "linux/amd64", DataDir: t.TempDir()}
 	b, err := Open(t.Context(), cfg, st, nil, nil)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -343,7 +343,7 @@ func TestIntegrationLeftovers(t *testing.T) {
 	if _, err := client.CreateNetwork(ctx, "mfit-left-"+strings.TrimPrefix(itNamespace, "itest-"), map[string]string{LabelNamespace: ns}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Host: itHost, Prefix: "mfit-", Namespace: ns, Platform: "linux/amd64", FlyAPIDir: t.TempDir()}
+	cfg := Config{Host: itHost, Prefix: "mfit-", Namespace: ns, Platform: "linux/amd64", DataDir: t.TempDir()}
 	if _, err := Open(ctx, cfg, store.New(), nil, nil); err == nil {
 		t.Fatal("Open succeeded over a leftover network")
 	}

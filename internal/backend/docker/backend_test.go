@@ -1,6 +1,8 @@
 package docker
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -14,7 +16,7 @@ func testConfig(fd *fakeDaemon) Config {
 	cfg.Host = fd.host()
 	cfg.Prefix = "mf-"
 	cfg.Namespace = "test"
-	cfg.FlyAPIDir = fd.t.TempDir()
+	cfg.DataDir = fd.t.TempDir()
 	return cfg
 }
 
@@ -218,5 +220,41 @@ func TestCleanOnExit(t *testing.T) {
 		if fd.container("unrelated") == nil {
 			t.Fatal("Close removed a container outside the namespace")
 		}
+	}
+}
+
+// TestDataDir: Open empties <data dir>/<namespace> — and only it — and Close
+// removes it.
+func TestDataDir(t *testing.T) {
+	fd := newFakeDaemon(t)
+	cfg := testConfig(fd)
+	stale := filepath.Join(cfg.DataDir, "test", "snapshots", "demo", "old.tar")
+	other := filepath.Join(cfg.DataDir, "other", "keep")
+	for _, p := range []string{stale, other} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	b, err := Open(t.Context(), cfg, store.New(), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(stale); !os.IsNotExist(err) {
+		t.Errorf("a leftover of the namespace survived Open: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "test")); err != nil {
+		t.Errorf("Open did not create the namespace's data dir: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(cfg.DataDir, "test")); !os.IsNotExist(err) {
+		t.Errorf("Close left the namespace's data dir: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("another namespace's file is gone: %v", err)
 	}
 }

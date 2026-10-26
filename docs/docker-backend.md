@@ -19,8 +19,8 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-clean` | `MUDFLAPS_DOCKER_CLEAN=1` | off | Remove the namespace's leftovers at startup instead of refusing to start. |
 | `-docker-clean-on-exit` | `MUDFLAPS_DOCKER_CLEAN_ON_EXIT=1` | off | Remove all of the namespace's resources when mudflaps stops. |
 | `-docker-self` | `MUDFLAPS_DOCKER_SELF` | detected | The container mudflaps runs in (ID or name). |
-| `-flyapi-dir` | `MUDFLAPS_FLYAPI_DIR` | temp dir; `/var/lib/mudflaps/flyapi` in the image | Where the machines' `/.fly/api` sockets live. |
-| `-flyapi-volume` | `MUDFLAPS_FLYAPI_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_FLYAPI_DIR`. |
+| `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
+| `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
 mudflaps negotiates the Engine API version (it speaks 1.41 to 1.47) and exits
 at once when the daemon does not answer.
@@ -123,17 +123,25 @@ curl --unix-socket /.fly/api \
   -X POST "http://flaps/v1/apps/$FLY_APP_NAME/machines/$FLY_MACHINE_ID/suspend"
 ```
 
-mudflaps creates the socket in `<dir>/<namespace>/<app>-<machine id>/api`,
-mode `0666` in `0755` directories so a non-root process (say `1000:1000`) can
-use it, and mounts that directory at `/.fly` in the machine:
+mudflaps creates the socket in
+`<data dir>/<namespace>/flyapi/<app>-<machine id>/api`, mode `0666` in `0755`
+directories so a non-root process (say `1000:1000`) can use it, and mounts
+that directory at `/.fly` in the machine:
 
-- mudflaps on the host: a bind mount; `dir` is `MUDFLAPS_FLYAPI_DIR`, by
+- mudflaps on the host: a bind mount; the data dir is `MUDFLAPS_DATA_DIR`, by
   default a directory under the system temp dir;
-- mudflaps in a container: `dir` must be the mount point of a named volume,
-  given as `MUDFLAPS_FLYAPI_VOLUME`, which machines mount with a subpath (Engine
-  API 1.45 or later). The image sets `MUDFLAPS_FLYAPI_DIR=/var/lib/mudflaps/flyapi`
+- mudflaps in a container: the data dir must be the mount point of a named
+  volume, given as `MUDFLAPS_DATA_VOLUME`, which machines mount with a subpath
+  (Engine API 1.45 or later). The image sets `MUDFLAPS_DATA_DIR=/var/lib/mudflaps`
   and owns that directory as `nonroot`, so a fresh volume mounted there is
   writable. Without the volume, `/.fly/api` is off (mudflaps says so at start).
+
+## The data directory
+
+`MUDFLAPS_DATA_DIR` holds, per namespace, what mudflaps keeps on disk: the
+`/.fly/api` sockets and the volume snapshots. Like the store, it only makes
+sense for one run: mudflaps empties `<data dir>/<namespace>` at start and
+removes it when it stops.
 
 ## Running mudflaps in a container
 
@@ -152,7 +160,7 @@ docker run --rm -p 4280:4280 \
 With Compose, put the group in `group_add` (the socket's numeric GID, here read
 from `DOCKER_GID` in the environment or an `.env` file). A complete setup,
 with the [proxy](proxy.md) and `/.fly/api` (the volume's `name:` keeps Compose
-from prefixing it, so `MUDFLAPS_FLYAPI_VOLUME` can name it):
+from prefixing it, so `MUDFLAPS_DATA_VOLUME` can name it):
 
 ```yaml
 services:
@@ -161,18 +169,18 @@ services:
     ports: ["4280:4280", "8080:8080"]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - flyapi:/var/lib/mudflaps/flyapi
+      - data:/var/lib/mudflaps
     group_add:
       - "${DOCKER_GID}"
     environment:
       MUDFLAPS_BACKEND: docker
       MUDFLAPS_DOCKER_NAMESPACE: dev
       MUDFLAPS_PROXY_ADDR: ":8080"
-      MUDFLAPS_FLYAPI_VOLUME: mudflaps-flyapi
+      MUDFLAPS_DATA_VOLUME: mudflaps-data
       MUDFLAPS_DOCKER_CLEAN_ON_EXIT: "1"
 volumes:
-  flyapi:
-    name: mudflaps-flyapi
+  data:
+    name: mudflaps-data
 ```
 
 mudflaps finds its own container, joins the apps' networks, and the proxy

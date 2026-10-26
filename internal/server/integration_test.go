@@ -154,7 +154,7 @@ func startStack(t *testing.T, idle time.Duration) *stack {
 			Prefix:    strings.TrimPrefix(itNamespace, "itest-") + "-",
 			Namespace: itNamespace,
 			Platform:  "linux/amd64",
-			FlyAPIDir: t.TempDir(),
+			DataDir:   t.TempDir(),
 		},
 		Proxy: proxy.Config{Addr: "127.0.0.1:0", Idle: idle, WakeTimeout: 30 * time.Second},
 	})

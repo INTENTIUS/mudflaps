@@ -17,15 +17,16 @@ RUN CGO_ENABLED=0 go build \
     -trimpath \
     -ldflags "-s -w -X main.version=${VERSION}" \
     -o /out/mudflaps ./cmd/mudflaps \
-    && mkdir -p /out/flyapi
+    && mkdir -p /out/data
 
 # ---- final stage ----
 FROM gcr.io/distroless/static:nonroot
 COPY --from=build /out/mudflaps /usr/local/bin/mudflaps
-# The docker backend's /.fly/api sockets live here. Owned by nonroot so that a
-# fresh named volume mounted on it (MUDFLAPS_FLYAPI_VOLUME) is writable too.
-COPY --from=build --chown=nonroot:nonroot /out/flyapi /var/lib/mudflaps/flyapi
-ENV MUDFLAPS_FLYAPI_DIR=/var/lib/mudflaps/flyapi
+# The docker backend's files (/.fly/api sockets, snapshots) live here. Owned by
+# nonroot so that a fresh named volume mounted on it (MUDFLAPS_DATA_VOLUME) is
+# writable too.
+COPY --from=build --chown=nonroot:nonroot /out/data /var/lib/mudflaps
+ENV MUDFLAPS_DATA_DIR=/var/lib/mudflaps
 EXPOSE 4280
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/mudflaps"]

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -44,13 +46,14 @@ type Config struct {
 	// app's network to reach its machines. Empty: detected from
 	// /proc/self/mountinfo, or none when mudflaps runs on the host.
 	Self string
-	// FlyAPIDir is where mudflaps creates each machine's /.fly/api socket.
-	// On the host it is bind-mounted into the machines (default: a directory
-	// under the system temp dir). In a container it must be the mount point
-	// of the named volume FlyAPIVolume, which the machines mount with a
-	// subpath; without both, /.fly/api is off.
-	FlyAPIDir    string
-	FlyAPIVolume string
+	// DataDir is where mudflaps keeps its files: per namespace, the
+	// machines' /.fly/api sockets and the volume snapshots (default: a
+	// directory under the system temp dir). In a container it should be the
+	// mount point of the named volume DataVolume, which machines mount (with
+	// a subpath) to reach their /.fly/api; without DataVolume there,
+	// /.fly/api is off.
+	DataDir    string
+	DataVolume string
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
@@ -95,6 +98,8 @@ type Backend struct {
 	log    *slog.Logger
 	// self is the ID of the container mudflaps runs in ("" on the host).
 	self string
+	// dataRoot is <DataDir>/<namespace>, emptied at start.
+	dataRoot string
 	// api serves the machines' /.fly/api sockets (nil when off).
 	api *flyAPI
 
@@ -148,6 +153,9 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	if err := b.checkLeftovers(ctx); err != nil {
 		return nil, err
 	}
+	if err := b.setupData(); err != nil {
+		return nil, err
+	}
 	if err := b.setupFlyAPI(); err != nil {
 		return nil, err
 	}
@@ -157,6 +165,27 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	log.Info("docker backend ready", "host", cfg.Host, "engine", v.Version, "api", client.APIVersion(),
 		"namespace", cfg.Namespace, "prefix", cfg.Prefix, "self", b.self)
 	return b, nil
+}
+
+// setupData settles <DataDir>/<namespace> and clears what an earlier run left
+// there: like the store, the sockets and snapshots it holds only make sense
+// for this run.
+func (b *Backend) setupData() error {
+	dir := b.cfg.DataDir
+	if dir == "" {
+		dir = filepath.Join(os.TempDir(), "mudflaps-data")
+	}
+	root := filepath.Join(dir, b.cfg.Namespace)
+	if err := os.RemoveAll(root); err != nil {
+		return fmt.Errorf("data dir: clearing %s: %w", root, err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return fmt.Errorf("data dir: %w", err)
+	}
+	_ = os.Chmod(dir, 0o755)
+	_ = os.Chmod(root, 0o755)
+	b.dataRoot = root
+	return nil
 }
 
 // ---- names and labels ----
