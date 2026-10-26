@@ -67,6 +67,27 @@ injected clock. Real flaps has no such magic image; the sentinel is the single
 injection point that lets an applier exercise its failure/cancel/rollback path
 offline.
 
+## Machine config
+
+A machine's `config` reads back as the client sent it. mudflaps models the
+members it acts on (`image`, `env`, `metadata`, `guest`, `services`, `ports`,
+`restart`, `mounts`); every other member — `files`, `init`, `stop_config`,
+`checks`, `services[].autostop`, `ports[].force_https`, and fields the API adds
+later — is kept verbatim on the object it belongs to and written back
+unchanged by create, get, list and update. An update replaces the whole config,
+as on Fly.
+
+Two details follow real Fly's own types rather than the bytes sent:
+
+- Modelled fields carry fly-go's `omitempty`, so a zero value such as
+  `"max_retries": 0` is not echoed.
+- Member names of modelled fields match case-insensitively (`"Image"` fills
+  `image` and reads back as `image`).
+
+One known difference: `services[].autostop` is echoed in the form sent, while
+real Fly answers `"off"` and `"stop"` with the legacy booleans `false` and
+`true` (the OpenAPI spec documents this for backward compatibility).
+
 ## Leases and nonces
 
 A lease grants its holder exclusive rights to mutate a machine. The holder

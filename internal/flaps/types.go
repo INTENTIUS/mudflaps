@@ -104,9 +104,10 @@ type MachineVersion struct {
 	State      MachineState `json:"state"`
 }
 
-// MachineConfig is the desired configuration of a machine. Only the commonly
-// used fields are modelled; the applier under test cares chiefly about image,
-// env, and metadata.
+// MachineConfig is the desired configuration of a machine. Only the fields
+// mudflaps acts on are modelled; every other member a client sends (files,
+// init, stop_config, checks, …) is kept in Extra and written back unchanged.
+// The nested config types below do the same.
 type MachineConfig struct {
 	Image    string            `json:"image,omitempty"`
 	Env      map[string]string `json:"env,omitempty"`
@@ -115,6 +116,9 @@ type MachineConfig struct {
 	Services []Service         `json:"services,omitempty"`
 	Restart  *Restart          `json:"restart,omitempty"`
 	Mounts   []MachineMount    `json:"mounts,omitempty"`
+
+	// Extra holds the config members not modelled above.
+	Extra Extra `json:"-"`
 }
 
 // MachineMount attaches a volume to a machine at a path. Field names mirror
@@ -130,6 +134,9 @@ type MachineMount struct {
 	SizeGbLimit            int    `json:"size_gb_limit,omitempty"`
 	AddSizeGb              int    `json:"add_size_gb,omitempty"`
 	ExtendThresholdPercent int    `json:"extend_threshold_percent,omitempty"`
+
+	// Extra holds the mount members not modelled above.
+	Extra Extra `json:"-"`
 }
 
 // MachineGuest is the resource allocation for a machine.
@@ -137,6 +144,9 @@ type MachineGuest struct {
 	CPUKind  string `json:"cpu_kind,omitempty"`
 	CPUs     int    `json:"cpus,omitempty"`
 	MemoryMB int    `json:"memory_mb,omitempty"`
+
+	// Extra holds the guest members not modelled above (gpus, kernel_args, …).
+	Extra Extra `json:"-"`
 }
 
 // Service is a single exposed service on a machine.
@@ -144,18 +154,30 @@ type Service struct {
 	Protocol     string `json:"protocol,omitempty"`
 	InternalPort int    `json:"internal_port,omitempty"`
 	Ports        []Port `json:"ports,omitempty"`
+
+	// Extra holds the service members not modelled above (autostop,
+	// autostart, min_machines_running, checks, concurrency, …). autostop
+	// keeps whichever form the client sent: a string or a legacy boolean.
+	Extra Extra `json:"-"`
 }
 
 // Port is a published port on a service.
 type Port struct {
 	Port     int      `json:"port,omitempty"`
 	Handlers []string `json:"handlers,omitempty"`
+
+	// Extra holds the port members not modelled above (force_https,
+	// tls_options, http_options, start_port, end_port, …).
+	Extra Extra `json:"-"`
 }
 
 // Restart is a machine's restart policy.
 type Restart struct {
 	Policy     string `json:"policy,omitempty"`
 	MaxRetries int    `json:"max_retries,omitempty"`
+
+	// Extra holds the restart members not modelled above.
+	Extra Extra `json:"-"`
 }
 
 // ImageRef describes the resolved image backing a machine.

@@ -16,6 +16,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
   startup. `/_mudflaps/health` reports the running backend.
 
+### Fixed
+
+- A machine's `config` now reads back as the client sent it. Members mudflaps
+  does not model — `files`, `init`, `stop_config`, `checks`, `dns`,
+  `processes`, `services[].autostop`/`autostart`/`min_machines_running`/
+  `checks`, `ports[].force_https`/`tls_options`/`http_options`, extra `guest`,
+  `restart` and `mounts` members, and anything the API adds later — were
+  dropped on decode, so a deployed config looked drifted on every read. They
+  are now kept verbatim on the object they belong to (`autostop` keeps its
+  string or boolean form) and echoed by create, get, list, org list and update;
+  an update still replaces the config whole.
+
 ## [0.5.0] - 2026-07-16
 
 ### Added

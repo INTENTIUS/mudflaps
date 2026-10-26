@@ -189,25 +189,32 @@ func cloneMachine(m *flaps.Machine) *flaps.Machine {
 		cfg := *m.Config
 		cfg.Env = cloneStringMap(m.Config.Env)
 		cfg.Metadata = cloneStringMap(m.Config.Metadata)
+		cfg.Extra = m.Config.Extra.Clone()
 		if m.Config.Guest != nil {
 			g := *m.Config.Guest
+			g.Extra = g.Extra.Clone()
 			cfg.Guest = &g
 		}
 		if m.Config.Restart != nil {
 			r := *m.Config.Restart
+			r.Extra = r.Extra.Clone()
 			cfg.Restart = &r
 		}
 		if m.Config.Services != nil {
 			svcs := make([]flaps.Service, len(m.Config.Services))
 			for i, svc := range m.Config.Services {
 				svc.Ports = clonePorts(svc.Ports)
+				svc.Extra = svc.Extra.Clone()
 				svcs[i] = svc
 			}
 			cfg.Services = svcs
 		}
 		if m.Config.Mounts != nil {
 			mounts := make([]flaps.MachineMount, len(m.Config.Mounts))
-			copy(mounts, m.Config.Mounts)
+			for i, mt := range m.Config.Mounts {
+				mt.Extra = mt.Extra.Clone()
+				mounts[i] = mt
+			}
 			cfg.Mounts = mounts
 		}
 		c.Config = &cfg
@@ -224,7 +231,8 @@ func cloneMachine(m *flaps.Machine) *flaps.Machine {
 }
 
 // clonePorts deep-copies a service's ports, including each port's Handlers
-// slice, so a returned machine never aliases the stored one's nested slices.
+// slice and Extra members, so a returned machine never aliases the stored one's
+// nested slices or maps.
 func clonePorts(in []flaps.Port) []flaps.Port {
 	if in == nil {
 		return nil
@@ -234,6 +242,7 @@ func clonePorts(in []flaps.Port) []flaps.Port {
 		if p.Handlers != nil {
 			p.Handlers = append([]string(nil), p.Handlers...)
 		}
+		p.Extra = p.Extra.Clone()
 		out[i] = p
 	}
 	return out
