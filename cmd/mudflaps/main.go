@@ -50,6 +50,8 @@ func run() error {
 		"docker backend: platform images are pulled and run for (os/arch)")
 	dockerClean := flag.Bool("docker-clean", envBool("MUDFLAPS_DOCKER_CLEAN"),
 		"docker backend: remove the namespace's leftover resources at startup instead of refusing to start")
+	dockerCleanOnExit := flag.Bool("docker-clean-on-exit", envBool("MUDFLAPS_DOCKER_CLEAN_ON_EXIT"),
+		"docker backend: remove all of the namespace's resources when mudflaps stops")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -71,6 +73,8 @@ func run() error {
 			Namespace: *dockerNamespace,
 			Platform:  *dockerPlatform,
 			Clean:     *dockerClean,
+
+			CleanOnExit: *dockerCleanOnExit,
 		},
 	})
 	if err != nil {

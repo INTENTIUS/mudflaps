@@ -183,3 +183,39 @@ func TestVolumes(t *testing.T) {
 		t.Fatalf("DestroyVolume of a gone volume = %v, want nil", err)
 	}
 }
+
+// TestCleanOnExit: with CleanOnExit, Close removes everything of the
+// namespace — and nothing else; without it, Close leaves it all.
+func TestCleanOnExit(t *testing.T) {
+	for _, clean := range []bool{false, true} {
+		fd := newFakeDaemon(t)
+		fd.images["app:1"] = true
+		cl := fd.client()
+		ctx := t.Context()
+		cfg := testConfig(fd)
+		cfg.CleanOnExit = clean
+		b, err := Open(ctx, cfg, store.New(), nil, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+			t.Fatal(err)
+		}
+		id, _ := cl.CreateContainer(ctx, "mf-demo-m1", "", ContainerSpec{Image: "app:1", Labels: b.labels(LabelApp, "demo")})
+		_ = cl.StartContainer(ctx, id)
+		_, _ = cl.CreateContainer(ctx, "unrelated", "", ContainerSpec{Image: "app:1"})
+		if err := b.Close(); err != nil {
+			t.Fatalf("Close: %v", err)
+		}
+		left, _ := b.listNamespace(ctx)
+		if got := len(left.names()); clean && got != 0 || !clean && got != 3 {
+			t.Fatalf("CleanOnExit=%v: %d namespace resources left (%v)", clean, got, left.names())
+		}
+		if fd.container("unrelated") == nil {
+			t.Fatal("Close removed a container outside the namespace")
+		}
+	}
+}

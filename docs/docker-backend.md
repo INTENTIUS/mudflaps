@@ -17,6 +17,7 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-namespace` | `MUDFLAPS_DOCKER_NAMESPACE` | `default` | Value of the `mudflaps.namespace` label on everything mudflaps creates. |
 | `-docker-platform` | `MUDFLAPS_DOCKER_PLATFORM` | `linux/amd64` | Platform images are pulled and containers created for. |
 | `-docker-clean` | `MUDFLAPS_DOCKER_CLEAN=1` | off | Remove the namespace's leftovers at startup instead of refusing to start. |
+| `-docker-clean-on-exit` | `MUDFLAPS_DOCKER_CLEAN_ON_EXIT=1` | off | Remove all of the namespace's resources when mudflaps stops. |
 
 mudflaps negotiates the Engine API version (it speaks 1.41 to 1.47) and exits
 at once when the daemon does not answer.
@@ -33,7 +34,9 @@ The store lives in memory; the containers do not. At startup mudflaps looks for
 resources of its namespace left by an earlier run and, by default, **refuses to
 start**, listing them. Remove them yourself, or start once with `-docker-clean`
 to let mudflaps remove them. Stopping mudflaps leaves its containers, networks
-and volumes in place.
+and volumes in place, unless `-docker-clean-on-exit` asks it to remove them
+all as it stops — handy when mudflaps runs in Compose and goes through
+`down`/`up` cycles.
 
 ## What maps to what
 

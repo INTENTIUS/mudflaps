@@ -64,6 +64,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   label, and only resources with that label are touched; mudflaps exits when
   the daemon (`MUDFLAPS_DOCKER_HOST`) does not answer, and refuses to start
   over a namespace's leftovers unless `-docker-clean` removes them.
+- `-docker-clean-on-exit` / `MUDFLAPS_DOCKER_CLEAN_ON_EXIT`: the docker backend
+  removes all of its namespace's resources when mudflaps stops (off by
+  default), so a `compose down`/`up` cycle starts clean.
 
 ### Changed
 

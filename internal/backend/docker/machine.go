@@ -358,12 +358,27 @@ func (b *Backend) Ps(ctx context.Context, app, machineID string) ([]flaps.Proces
 	return out, nil
 }
 
+// cleanOnExitTimeout bounds the removal of the namespace's resources on Close.
+const cleanOnExitTimeout = time.Minute
+
 // Close stops the backend's background work — the event watcher and the
 // operations already queued — and waits for it. Containers, networks and
-// volumes stay.
+// volumes stay, unless cfg.CleanOnExit asks to remove them all.
 func (b *Backend) Close() error {
 	b.cancel()
 	b.watchers.Wait()
 	b.jobs.wg.Wait()
-	return nil
+	if !b.cfg.CleanOnExit {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), cleanOnExitTimeout)
+	defer cancel()
+	r, err := b.listNamespace(ctx)
+	if err != nil {
+		return err
+	}
+	if found := r.names(); len(found) > 0 {
+		b.log.Info("removing the namespace's docker resources on exit", "namespace", b.cfg.Namespace, "resources", strings.Join(found, ", "))
+	}
+	return b.removeNamespace(ctx, r)
 }

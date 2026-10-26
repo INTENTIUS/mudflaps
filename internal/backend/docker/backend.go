@@ -34,6 +34,9 @@ type Config struct {
 	// Clean removes the namespace's leftover resources at startup instead of
 	// refusing to start.
 	Clean bool
+	// CleanOnExit removes all of the namespace's resources when the backend
+	// closes, so the next start finds none (for compose down/up cycles).
+	CleanOnExit bool
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
@@ -162,32 +165,73 @@ func (b *Backend) filter(kv ...string) []string {
 
 // ---- startup ----
 
+// namespaceResources is everything the namespace holds on the daemon.
+type namespaceResources struct {
+	containers []ContainerSummary
+	networks   []Network
+	volumes    []Volume
+}
+
+// names lists the resources for a message, "container x, network y, …".
+func (r namespaceResources) names() []string {
+	var found []string
+	for _, c := range r.containers {
+		found = append(found, "container "+strings.TrimPrefix(firstName(c.Names), "/"))
+	}
+	for _, n := range r.networks {
+		found = append(found, "network "+n.Name)
+	}
+	for _, v := range r.volumes {
+		found = append(found, "volume "+v.Name)
+	}
+	return found
+}
+
+// listNamespace lists the namespace's containers, networks and volumes.
+func (b *Backend) listNamespace(ctx context.Context) (namespaceResources, error) {
+	var r namespaceResources
+	var err error
+	if r.containers, err = b.client.ListContainers(ctx, b.filter()); err != nil {
+		return r, err
+	}
+	if r.networks, err = b.client.ListNetworks(ctx, b.filter()); err != nil {
+		return r, err
+	}
+	r.volumes, err = b.client.ListVolumes(ctx, b.filter())
+	return r, err
+}
+
+// removeNamespace removes the given resources: containers (forcibly) first,
+// then networks, then volumes.
+func (b *Backend) removeNamespace(ctx context.Context, r namespaceResources) error {
+	var errs []error
+	for _, c := range r.containers {
+		if err := b.client.RemoveContainer(ctx, c.ID, true); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	for _, n := range r.networks {
+		if err := b.client.RemoveNetwork(ctx, n.ID); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	for _, v := range r.volumes {
+		if err := b.client.RemoveVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // checkLeftovers lists the namespace's containers, networks and volumes. With
 // none it returns nil; otherwise it removes them when cfg.Clean is set and
 // fails, naming them, when it is not.
 func (b *Backend) checkLeftovers(ctx context.Context) error {
-	containers, err := b.client.ListContainers(ctx, b.filter())
+	r, err := b.listNamespace(ctx)
 	if err != nil {
 		return err
 	}
-	networks, err := b.client.ListNetworks(ctx, b.filter())
-	if err != nil {
-		return err
-	}
-	volumes, err := b.client.ListVolumes(ctx, b.filter())
-	if err != nil {
-		return err
-	}
-	var found []string
-	for _, c := range containers {
-		found = append(found, "container "+strings.TrimPrefix(firstName(c.Names), "/"))
-	}
-	for _, n := range networks {
-		found = append(found, "network "+n.Name)
-	}
-	for _, v := range volumes {
-		found = append(found, "volume "+v.Name)
-	}
+	found := r.names()
 	if len(found) == 0 {
 		return nil
 	}
@@ -197,23 +241,7 @@ func (b *Backend) checkLeftovers(ctx context.Context) error {
 			b.cfg.Namespace, len(found), strings.Join(found, ", "))
 	}
 	b.log.Warn("removing leftover docker resources", "namespace", b.cfg.Namespace, "resources", strings.Join(found, ", "))
-	var errs []error
-	for _, c := range containers {
-		if err := b.client.RemoveContainer(ctx, c.ID, true); err != nil && !IsNotFound(err) {
-			errs = append(errs, err)
-		}
-	}
-	for _, n := range networks {
-		if err := b.client.RemoveNetwork(ctx, n.ID); err != nil && !IsNotFound(err) {
-			errs = append(errs, err)
-		}
-	}
-	for _, v := range volumes {
-		if err := b.client.RemoveVolume(ctx, v.Name, true); err != nil && !IsNotFound(err) {
-			errs = append(errs, err)
-		}
-	}
-	return errors.Join(errs...)
+	return b.removeNamespace(ctx, r)
 }
 
 func firstName(names []string) string {
