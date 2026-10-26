@@ -140,23 +140,35 @@ func buildMachineImage(ctx context.Context, c *docker.Client) error {
 // backend, and the proxy on a listener of its own.
 type stack struct {
 	*harness
-	srv   *Server
-	proxy string // http://127.0.0.1:<port>
+	srv     *Server
+	proxy   string // http://127.0.0.1:<port>
+	dataDir string
 }
 
 func startStack(t *testing.T, idle time.Duration) *stack {
 	t.Helper()
+	return startStackWith(t, idle, nil)
+}
+
+// startStackWith is startStack with the docker backend's config adjusted by
+// mutate.
+func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config)) *stack {
+	t.Helper()
+	cfg := docker.Config{
+		Host:      itHost,
+		Prefix:    strings.TrimPrefix(itNamespace, "itest-") + "-",
+		Namespace: itNamespace,
+		Platform:  "linux/amd64",
+		DataDir:   t.TempDir(),
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
 	srv, err := Open(Options{
 		Version: "itest",
 		Backend: backend.Docker,
-		Docker: docker.Config{
-			Host:      itHost,
-			Prefix:    strings.TrimPrefix(itNamespace, "itest-") + "-",
-			Namespace: itNamespace,
-			Platform:  "linux/amd64",
-			DataDir:   t.TempDir(),
-		},
-		Proxy: proxy.Config{Addr: "127.0.0.1:0", Idle: idle, WakeTimeout: 30 * time.Second},
+		Docker:  cfg,
+		Proxy:   proxy.Config{Addr: "127.0.0.1:0", Idle: idle, WakeTimeout: 30 * time.Second},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -169,9 +181,9 @@ func startStack(t *testing.T, idle time.Duration) *stack {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { _ = srv.Proxy().Serve(ctx, ln); close(done) }()
-	s := &stack{harness: &harness{t: t, ts: ts}, srv: srv, proxy: "http://" + ln.Addr().String()}
+	s := &stack{harness: &harness{t: t, ts: ts}, srv: srv, proxy: "http://" + ln.Addr().String(), dataDir: cfg.DataDir}
 	t.Cleanup(func() {
-		for _, app := range []string{"web", "idle"} {
+		for _, app := range []string{"web", "idle", "snap", "down"} {
 			s.do(http.MethodDelete, "/v1/apps/"+app, nil, nil)
 		}
 		cancel()
@@ -340,4 +352,215 @@ func TestIntegrationAutostop(t *testing.T) {
 	if code, body := s.via("idle", "/"); code != 200 || !strings.Contains(body, m.ID) {
 		t.Fatalf("request after autostop = %d %q", code, body)
 	}
+}
+
+// machineOn creates a machine of the workload in app with volume vol mounted
+// at /data, and waits for it to start.
+func (s *stack) machineOn(app, vol string) flaps.Machine {
+	s.t.Helper()
+	cfg := `{"image": "` + itImage + `", "mounts": [{"volume": "` + vol + `", "path": "/data"}]}`
+	code, body := s.do(http.MethodPost, "/v1/apps/"+app+"/machines", map[string]any{"config": rawJSON(cfg)}, nil)
+	if code != http.StatusOK {
+		s.t.Fatalf("create machine on %s: %d %s", vol, code, body)
+	}
+	var m flaps.Machine
+	s.mustJSON(body, &m)
+	s.waitFor(app, m.ID, flaps.StateStarted)
+	return m
+}
+
+// exec runs the workload's command in a machine and fails unless it exits 0.
+func (s *stack) exec(app, id string, args ...string) string {
+	s.t.Helper()
+	code, body := s.do(http.MethodPost, "/v1/apps/"+app+"/machines/"+id+"/exec",
+		flaps.MachineExecRequest{Command: append([]string{"/machine"}, args...)}, nil)
+	var res flaps.ExecResponse
+	if code == http.StatusOK {
+		s.mustJSON(body, &res)
+	}
+	if code != http.StatusOK || res.ExitCode != 0 {
+		s.t.Fatalf("exec %v: %d %s", args, code, body)
+	}
+	return res.Stdout
+}
+
+// TestIntegrationSnapshot: a file written on a volume is in a snapshot taken
+// while its machine runs and in one taken while it is stopped; a new volume
+// created from the snapshot gives a new machine the same bytes, with the
+// owner the files had (the machine runs as 1000:1000 and can write there).
+// The snapshot's data goes with its app.
+func TestIntegrationSnapshot(t *testing.T) {
+	s := startStack(t, time.Hour)
+	if code, body := s.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "snap", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	vol := s.createVolume("snap", flaps.CreateVolumeRequest{Name: "data"})
+	m := s.machineOn("snap", vol.ID)
+	const note = "the same bytes, please\n"
+	s.exec("snap", m.ID, "write", "/data/note.txt", note)
+
+	s.snapshot("snap", vol.ID) // the machine runs
+	s.lifecycle("snap", m.ID, "stop", flaps.StateStopped)
+	s.snapshot("snap", vol.ID) // the machine is stopped
+	snaps := s.snapshots("snap", vol.ID)
+	if len(snaps) != 2 {
+		t.Fatalf("snapshots = %+v, want two", snaps)
+	}
+	for _, snap := range snaps {
+		if snap.Size != len(note) || !strings.HasPrefix(snap.Digest, "sha256:") {
+			t.Fatalf("snapshot = %+v, want size %d and a sha256 digest", snap, len(note))
+		}
+	}
+	archive := filepath.Join(s.dataDir, itNamespace, "snapshots", "snap", snaps[1].ID+".tar")
+	if _, err := os.Stat(archive); err != nil {
+		t.Fatalf("snapshot archive: %v", err)
+	}
+
+	restored := s.createVolume("snap", map[string]any{"name": "copy", "snapshot_id": snaps[1].ID})
+	m2 := s.machineOn("snap", restored.ID)
+	if got := s.exec("snap", m2.ID, "cat", "/data/note.txt"); got != note {
+		t.Fatalf("restored file = %q, want %q", got, note)
+	}
+	s.exec("snap", m2.ID, "write", "/data/after.txt", "still writable")
+
+	if code, body := s.do(http.MethodDelete, "/v1/apps/snap", nil, nil); code != http.StatusAccepted {
+		t.Fatalf("delete app: %d %s", code, body)
+	}
+	if _, err := os.Stat(archive); !os.IsNotExist(err) {
+		t.Fatalf("snapshot archive after deleting the app: %v, want it gone", err)
+	}
+}
+
+// forwarder relays TCP connections to the daemon, so a test can take the
+// daemon away (cut: every connection is dropped, new ones closed at once)
+// and bring it back (restore).
+type forwarder struct {
+	ln      net.Listener
+	network string
+	addr    string
+
+	mu    sync.Mutex
+	down  bool
+	conns map[net.Conn]bool
+}
+
+func newForwarder(t *testing.T) *forwarder {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &forwarder{ln: ln, network: "unix", addr: strings.TrimPrefix(itHost, "unix://"), conns: map[net.Conn]bool{}}
+	if rest, ok := strings.CutPrefix(itHost, "tcp://"); ok {
+		f.network, f.addr = "tcp", rest
+	}
+	go f.serve()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		f.cut()
+	})
+	return f
+}
+
+func (f *forwarder) host() string { return "tcp://" + f.ln.Addr().String() }
+
+func (f *forwarder) serve() {
+	for {
+		c, err := f.ln.Accept()
+		if err != nil {
+			return
+		}
+		go f.relay(c)
+	}
+}
+
+func (f *forwarder) relay(c net.Conn) {
+	d, err := net.Dial(f.network, f.addr)
+	if err != nil {
+		_ = c.Close()
+		return
+	}
+	f.mu.Lock()
+	if f.down {
+		f.mu.Unlock()
+		_, _ = c.Close(), d.Close()
+		return
+	}
+	f.conns[c], f.conns[d] = true, true
+	f.mu.Unlock()
+	done := make(chan struct{}, 2)
+	go func() { _, _ = io.Copy(d, c); done <- struct{}{} }()
+	go func() { _, _ = io.Copy(c, d); done <- struct{}{} }()
+	<-done
+	_, _ = c.Close(), d.Close()
+	f.mu.Lock()
+	delete(f.conns, c)
+	delete(f.conns, d)
+	f.mu.Unlock()
+}
+
+func (f *forwarder) cut() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.down = true
+	for c := range f.conns {
+		_ = c.Close()
+	}
+}
+
+func (f *forwarder) restore() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.down = false
+}
+
+// TestIntegrationDaemonDown: when the daemon stops answering, every machine
+// and volume turns unreachable after the configured failed pings — the
+// operations that need the host answer 503, an injected status still wins —
+// and all are ok again once it answers.
+func TestIntegrationDaemonDown(t *testing.T) {
+	fwd := newForwarder(t)
+	s := startStackWith(t, time.Hour, func(c *docker.Config) {
+		c.Host = fwd.host()
+		c.PingInterval, c.PingFailures = 200*time.Millisecond, 2
+	})
+	m := s.app("down", "")
+	vol := s.createVolume("down", flaps.CreateVolumeRequest{Name: "data"})
+	base := "/v1/apps/down/machines/" + m.ID
+	waitHosts := func(want flaps.HostStatus) {
+		t.Helper()
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			machine := s.waitFor("down", m.ID, flaps.StateStarted).HostStatus
+			volume := s.getVolume("down", vol.ID).HostStatus
+			if machine == want && volume == want {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("host status: machine %q, volume %q; want %q", machine, volume, want)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	waitHosts(flaps.HostStatusOK)
+
+	fwd.cut()
+	waitHosts(flaps.HostStatusUnreachable)
+	if code, body := s.do(http.MethodPost, base+"/stop", nil, nil); code != http.StatusServiceUnavailable {
+		t.Fatalf("stop with the daemon away = %d %s, want 503", code, body)
+	}
+	inject := "/_mudflaps/apps/down/machines/" + m.ID + "/host_status"
+	if code, body := s.do(http.MethodPut, inject, map[string]any{"host_status": "ok"}, nil); code != http.StatusOK {
+		t.Fatalf("inject: %d %s", code, body)
+	}
+	if got := s.waitFor("down", m.ID, flaps.StateStarted).HostStatus; got != flaps.HostStatusOK {
+		t.Fatalf("injected ok with the daemon away = %q", got)
+	}
+	if code, body := s.do(http.MethodDelete, inject, nil, nil); code != http.StatusOK {
+		t.Fatalf("withdraw: %d %s", code, body)
+	}
+
+	fwd.restore()
+	waitHosts(flaps.HostStatusOK)
+	s.lifecycle("down", m.ID, "stop", flaps.StateStopped)
 }

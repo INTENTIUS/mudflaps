@@ -257,4 +257,6 @@ They build their workload image `FROM scratch` from
 `internal/backend/docker/testdata/machine`, running as `1000:1000` (nothing is
 pulled), use a namespace of their own, and fail if any container, network or
 volume of it is left at the end. The backend's tests drive it directly; the
-server's run the whole stack — API, backend, proxy and `/.fly/api`.
+server's run the whole stack — API, backend, proxy and `/.fly/api`, a
+snapshot restored into a new volume and read by a new machine, and a daemon
+that goes away (a TCP relay to its socket that the test cuts) and comes back.
