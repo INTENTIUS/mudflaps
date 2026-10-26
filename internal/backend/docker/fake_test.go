@@ -85,7 +85,11 @@ func newFakeDaemon(t *testing.T) *fakeDaemon {
 		execs:         map[string]*fakeExec{},
 	}
 	fd.ts = httptest.NewServer(http.HandlerFunc(fd.serve))
-	t.Cleanup(fd.ts.Close)
+	t.Cleanup(func() {
+		// Event streams never end on their own: cut them so Close returns.
+		fd.ts.CloseClientConnections()
+		fd.ts.Close()
+	})
 	return fd
 }
 

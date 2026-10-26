@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/clock"
@@ -77,9 +78,10 @@ type Backend struct {
 	log    *slog.Logger
 
 	// ctx bounds the background work; Close cancels it.
-	ctx    context.Context
-	cancel context.CancelFunc
-	jobs   serial
+	ctx      context.Context
+	cancel   context.CancelFunc
+	jobs     serial
+	watchers sync.WaitGroup
 }
 
 // Open connects to the daemon, negotiates the API version and checks the
@@ -123,6 +125,8 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 		return nil, err
 	}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
+	b.watchers.Add(1)
+	go b.watch()
 	log.Info("docker backend ready", "host", cfg.Host, "engine", v.Version, "api", client.APIVersion(),
 		"namespace", cfg.Namespace, "prefix", cfg.Prefix)
 	return b, nil

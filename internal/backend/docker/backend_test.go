@@ -29,6 +29,7 @@ func openBackend(t *testing.T, fd *fakeDaemon) (*Backend, *store.Store) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	t.Cleanup(func() { _ = b.Close() })
 	return b, st
 }
 
@@ -47,9 +48,11 @@ func TestOpenValidatesAndConnects(t *testing.T) {
 			t.Fatalf("Open(%+v) succeeded", cfg)
 		}
 	}
-	if _, err := Open(t.Context(), testConfig(fd), store.New(), nil, nil); err != nil {
+	b, err := Open(t.Context(), testConfig(fd), store.New(), nil, nil)
+	if err != nil {
 		t.Fatalf("Open with a good config: %v", err)
 	}
+	_ = b.Close()
 }
 
 // TestOpenRefusesLeftovers: resources of the namespace from an earlier run
@@ -87,9 +90,11 @@ func TestOpenRefusesLeftovers(t *testing.T) {
 
 	cfg := testConfig(fd)
 	cfg.Clean = true
-	if _, err := Open(ctx, cfg, store.New(), nil, nil); err != nil {
+	b, err := Open(ctx, cfg, store.New(), nil, nil)
+	if err != nil {
 		t.Fatalf("Open with Clean: %v", err)
 	}
+	_ = b.Close()
 	if fd.container("mf-old-m1") != nil {
 		t.Fatal("Clean left the container")
 	}

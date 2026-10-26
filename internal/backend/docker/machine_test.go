@@ -57,7 +57,6 @@ func TestCreateBuildsTheContainer(t *testing.T) {
 	fd := newFakeDaemon(t)
 	fd.pullable["registry.example/app:1"] = true
 	b, st := openBackend(t, fd)
-	t.Cleanup(func() { _ = b.Close() })
 	if _, _, err := st.SetSecret("demo", "DB_PASSWORD", "s3cret", "t"); err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +128,6 @@ func TestCreateWithoutSecrets(t *testing.T) {
 	fd := newFakeDaemon(t)
 	fd.images["app:1"] = true
 	b, st := openBackend(t, fd)
-	t.Cleanup(func() { _ = b.Close() })
 	_, _, _ = st.SetSecret("demo", "TOKEN", "x", "t")
 	m := newMachine(t, st, "m1", `{"image": "app:1"}`, flaps.StateCreating)
 	if _, err := st.UpdateMachine("demo", m.ID, func(m *flaps.Machine) error { m.SkipSecrets = true; return nil }); err != nil {
@@ -152,7 +150,6 @@ func TestCreateWithoutSecrets(t *testing.T) {
 func TestCreateFailures(t *testing.T) {
 	fd := newFakeDaemon(t)
 	b, st := openBackend(t, fd)
-	t.Cleanup(func() { _ = b.Close() })
 	newMachine(t, st, "pull", `{"image": "nowhere/app:1"}`, flaps.StateCreating)
 	newMachine(t, st, "sentinel", `{"image": "mudflaps/unpullable"}`, flaps.StateCreating)
 	newMachine(t, st, "badfile", `{"image": "nowhere/app:1", "files": [{"guest_path": "relative", "raw_value": "eA=="}]}`, flaps.StateCreating)
@@ -175,7 +172,6 @@ func TestLifecycle(t *testing.T) {
 	fd.images["app:1"] = true
 	fd.images["app:2"] = true
 	b, st := openBackend(t, fd)
-	t.Cleanup(func() { _ = b.Close() })
 
 	// skip_launch: no container until the first start.
 	newMachine(t, st, "m1", `{"image": "app:1", "stop_config": {"signal": "SIGINT", "timeout": "3s"}}`, flaps.StateCreated)
@@ -281,7 +277,6 @@ func TestExecSignalPs(t *testing.T) {
 	fd := newFakeDaemon(t)
 	fd.images["app:1"] = true
 	b, st := openBackend(t, fd)
-	t.Cleanup(func() { _ = b.Close() })
 	newMachine(t, st, "m1", `{"image": "app:1", "init": {"cmd": ["serve"]}}`, flaps.StateCreating)
 	b.Create("demo", "m1")
 	waitState(t, st, "m1", flaps.StateStarted)

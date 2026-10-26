@@ -358,10 +358,12 @@ func (b *Backend) Ps(ctx context.Context, app, machineID string) ([]flaps.Proces
 	return out, nil
 }
 
-// Close stops the backend's background work and waits for the operations
-// already queued to finish. Containers, networks and volumes stay.
+// Close stops the backend's background work — the event watcher and the
+// operations already queued — and waits for it. Containers, networks and
+// volumes stay.
 func (b *Backend) Close() error {
 	b.cancel()
+	b.watchers.Wait()
 	b.jobs.wg.Wait()
 	return nil
 }
