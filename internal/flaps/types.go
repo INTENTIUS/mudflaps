@@ -509,6 +509,50 @@ type UpdateVolumeRequest struct {
 	AutoBackupEnabled *bool `json:"auto_backup_enabled"`
 }
 
+// OrgMachine is one machine in an organization-wide listing: an overview with
+// the app it belongs to and a reduced config.
+type OrgMachine struct {
+	ID        string                 `json:"id"`
+	Name      string                 `json:"name"`
+	AppName   string                 `json:"app_name"`
+	State     MachineState           `json:"state"`
+	Region    string                 `json:"region"`
+	PrivateIP string                 `json:"private_ip,omitempty"`
+	Version   string                 `json:"version"`
+	CreatedAt string                 `json:"created_at"`
+	UpdatedAt string                 `json:"updated_at"`
+	Config    *MachineOverviewConfig `json:"config,omitempty"`
+}
+
+// MachineOverviewConfig is the part of a machine config an overview shows.
+type MachineOverviewConfig struct {
+	Image    string            `json:"image,omitempty"`
+	Guest    *MachineGuest     `json:"guest,omitempty"`
+	Metadata map[string]string `json:"metadata,omitempty"`
+}
+
+// OrgMachinesResponse is the GET /v1/orgs/{org}/machines response.
+type OrgMachinesResponse struct {
+	Machines      []OrgMachine `json:"machines"`
+	NextCursor    string       `json:"next_cursor,omitempty"`
+	LastMachineID string       `json:"last_machine_id,omitempty"`
+	LastUpdatedAt string       `json:"last_updated_at,omitempty"`
+	ErrorRegions  []string     `json:"error_regions"`
+}
+
+// OrgVolume is one volume in an organization-wide listing.
+type OrgVolume struct {
+	Volume
+	AppName string `json:"app_name"`
+}
+
+// OrgVolumesResponse is the GET /v1/orgs/{org}/volumes response.
+type OrgVolumesResponse struct {
+	Volumes      []OrgVolume `json:"volumes"`
+	NextCursor   string      `json:"next_cursor,omitempty"`
+	LastVolumeID string      `json:"last_volume_id,omitempty"`
+}
+
 // Region is a Fly region. The capitalized JSON tags on RegionData match fly-go's
 // GetRegions response exactly (they are the wire contract).
 type Region struct {

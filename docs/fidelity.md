@@ -264,11 +264,20 @@ spec, with opaque cursors that survive inserts and deletes between pages:
   `?limit=` (1–1000) is given; the next page's cursor then comes in the
   `fly-next-cursor` header. A cursor without a limit is a `400`.
 
+- `GET /v1/orgs/{org}/machines` answers the spec's object: `machines` as
+  overviews (`app_name`, `version`, and a `config` reduced to `image`, `guest`
+  and `metadata`), oldest `updated_at` first, with `next_cursor`,
+  `last_machine_id`, `last_updated_at` and an empty `error_regions`. `limit`
+  defaults to 1000 and is capped there; `updated_after` keeps later machines
+  unless a cursor is given.
+- `GET /v1/orgs/{org}/volumes` answers `volumes` (each with `app_name`) by ID,
+  with `next_cursor` and `last_volume_id`, paged the same way. mudflaps keeps
+  no `updated_at` on volumes, so `updated_after` and `last_updated_at` are not
+  modeled there.
+
 A malformed limit or cursor is a `400`. Cursors never expire (Fly's expire
-after 30 minutes). The machine list's filters (`state`, `region`,
-`metadata.{key}`, `include_deleted`, `summary`) are not modeled, and the org
-lists (`/v1/orgs/{org}/machines`, `/v1/orgs/{org}/volumes`) still answer a
-bare array where the spec has an object with `next_cursor`.
+after 30 minutes). The machine lists' filters (`state`, `region`,
+`metadata.{key}`, `include_deleted`, `summary`) are not modeled.
 
 ## Certificates
 

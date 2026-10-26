@@ -974,12 +974,57 @@ func (s *Server) releaseLease(w http.ResponseWriter, r *http.Request) {
 // Org-scoped listing flattens across every app owned by the org slug. An unknown
 // org returns an empty list, not a 404.
 
+// orgMachines lists an overview of the org's machines, oldest updated_at first
+// (ID breaks ties), in pages of ?limit= (default and cap 1000) with
+// next_cursor. ?updated_after= keeps later machines unless a cursor is given,
+// which takes precedence.
 func (s *Server) orgMachines(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.store.ListMachinesByOrg(r.PathValue("org_slug")))
+	p, err := parsePage(r, 1000, 1000, true, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
+	q := r.URL.Query()
+	machines := s.store.ListMachinesByOrg(r.PathValue("org_slug"))
+	if raw := q.Get("updated_after"); raw != "" && q.Get("cursor") == "" {
+		after, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "updated_after must be an RFC 3339 timestamp")
+			return
+		}
+		machines = slices.DeleteFunc(machines, func(m flaps.OrgMachine) bool { return !updatedAt(m).After(after) })
+	}
+	key := func(m flaps.OrgMachine) string { return fmt.Sprintf("%020d/%s", max(updatedAt(m).UnixNano(), 0), m.ID) }
+	slices.SortFunc(machines, func(a, b flaps.OrgMachine) int { return strings.Compare(key(a), key(b)) })
+	page, next := paginate(machines, key, p)
+	resp := flaps.OrgMachinesResponse{Machines: page, NextCursor: next, ErrorRegions: []string{}}
+	if n := len(page); n > 0 {
+		resp.LastMachineID, resp.LastUpdatedAt = page[n-1].ID, page[n-1].UpdatedAt
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
+// updatedAt parses a machine's updated_at; an unparsable one sorts first.
+func updatedAt(m flaps.OrgMachine) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, m.UpdatedAt)
+	return t
+}
+
+// orgVolumes lists the org's volumes by ID, in pages of ?limit= (default and
+// cap 1000) with next_cursor.
 func (s *Server) orgVolumes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.store.ListVolumesByOrg(r.PathValue("org_slug")))
+	p, err := parsePage(r, 1000, 1000, true, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
+	vols := s.store.ListVolumesByOrg(r.PathValue("org_slug"))
+	page, next := paginate(vols, func(v flaps.OrgVolume) string { return v.ID }, p)
+	resp := flaps.OrgVolumesResponse{Volumes: page, NextCursor: next}
+	if n := len(page); n > 0 {
+		resp.LastVolumeID = page[n-1].ID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---- platform ----

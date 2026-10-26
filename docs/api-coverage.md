@@ -58,8 +58,8 @@ rather than a misleading success.
 | POST | `/v1/apps/{app}/certificates/acme` | Request an ACME certificate (`201`; shape only, no real ACME). |
 | GET | `/v1/apps/{app}/certificates/{hostname}` | Get a certificate. |
 | DELETE | `/v1/apps/{app}/certificates/{hostname}` | Delete a certificate (`204`). |
-| GET | `/v1/orgs/{org}/machines` | List machines across the org's apps. |
-| GET | `/v1/orgs/{org}/volumes` | List volumes across the org's apps. |
+| GET | `/v1/orgs/{org}/machines` | Machine overviews across the org's apps, oldest `updated_at` first (paged, `updated_after`). |
+| GET | `/v1/orgs/{org}/volumes` | Volumes across the org's apps, by ID (paged). |
 | GET | `/v1/platform/regions` | List Fly regions (a static, representative set). |
 | GET | `/_mudflaps/health` | Version, backend and coverage report (mudflaps-only). |
 | PUT | `/_mudflaps/apps/{app}/machines/{id}/host_status` | Inject a machine's host status (mudflaps-only). |

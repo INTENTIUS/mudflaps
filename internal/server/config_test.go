@@ -102,15 +102,13 @@ func TestMachineConfigRoundTripsThroughAPI(t *testing.T) {
 	_, body = h.do(http.MethodGet, base, nil, nil)
 	assertConfig(t, "GET machine", configOf(t, body), want)
 
-	for _, path := range []string{"/v1/apps/demo/machines", "/v1/orgs/personal/machines"} {
-		_, body = h.do(http.MethodGet, path, nil, nil)
-		var list []json.RawMessage
-		h.mustJSON(body, &list)
-		if len(list) != 1 {
-			t.Fatalf("GET %s = %s, want one machine", path, body)
-		}
-		assertConfig(t, "GET "+path, configOf(t, list[0]), want)
+	_, body = h.do(http.MethodGet, "/v1/apps/demo/machines", nil, nil)
+	var list []json.RawMessage
+	h.mustJSON(body, &list)
+	if len(list) != 1 {
+		t.Fatalf("GET machines = %s, want one machine", body)
 	}
+	assertConfig(t, "GET machines", configOf(t, list[0]), want)
 
 	// A metadata write touches only metadata.
 	if code, body := h.do(http.MethodPost, base+"/metadata/owner", map[string]string{"value": "tests"}, nil); code != http.StatusNoContent {

@@ -1138,18 +1138,19 @@ func TestOrgScopedListing(t *testing.T) {
 		}
 	}
 	_, body := h.do(http.MethodGet, "/v1/orgs/acme/machines", nil, nil)
-	var machines []flaps.Machine
-	h.mustJSON(body, &machines)
-	if len(machines) != 2 {
-		t.Fatalf("org acme machines = %d, want 2", len(machines))
+	var resp flaps.OrgMachinesResponse
+	h.mustJSON(body, &resp)
+	if len(resp.Machines) != 2 {
+		t.Fatalf("org acme machines = %d, want 2", len(resp.Machines))
 	}
 	// unknown org -> empty list, not 404
 	code, body := h.do(http.MethodGet, "/v1/orgs/nobody/machines", nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("unknown org = %d, want 200", code)
 	}
-	h.mustJSON(body, &machines)
-	if len(machines) != 0 {
-		t.Fatalf("unknown org machines = %d, want 0", len(machines))
+	resp = flaps.OrgMachinesResponse{}
+	h.mustJSON(body, &resp)
+	if len(resp.Machines) != 0 {
+		t.Fatalf("unknown org machines = %d, want 0", len(resp.Machines))
 	}
 }

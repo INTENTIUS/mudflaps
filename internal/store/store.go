@@ -923,44 +923,57 @@ func (s *Store) DeleteCertificate(app, hostname string) error {
 
 // ---- org-scoped listing ----
 
-// ListMachinesByOrg flattens machines across every app owned by the org slug,
-// sorted by ID.
-func (s *Store) ListMachinesByOrg(org string) []flaps.Machine {
+// ListMachinesByOrg returns an overview of every machine across the apps the
+// org slug owns, sorted by ID.
+func (s *Store) ListMachinesByOrg(org string) []flaps.OrgMachine {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var out []flaps.Machine
+	out := []flaps.OrgMachine{}
 	for _, e := range s.apps {
 		if e.app.Organization.Slug != org {
 			continue
 		}
 		for _, m := range e.machines {
-			out = append(out, *cloneMachine(m))
+			out = append(out, orgMachine(e.app.Name, cloneMachine(m)))
 		}
 	}
-	if out == nil {
-		out = []flaps.Machine{}
-	}
-	slices.SortFunc(out, func(a, b flaps.Machine) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(out, func(a, b flaps.OrgMachine) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }
 
-// ListVolumesByOrg flattens volumes across every app owned by the org slug,
-// sorted by ID.
-func (s *Store) ListVolumesByOrg(org string) []flaps.Volume {
+// orgMachine builds the overview of a machine (a copy the caller owns).
+func orgMachine(app string, m *flaps.Machine) flaps.OrgMachine {
+	om := flaps.OrgMachine{
+		ID:        m.ID,
+		Name:      m.Name,
+		AppName:   app,
+		State:     m.State,
+		Region:    m.Region,
+		PrivateIP: m.PrivateIP,
+		Version:   m.InstanceID,
+		CreatedAt: m.CreatedAt,
+		UpdatedAt: m.UpdatedAt,
+	}
+	if m.Config != nil {
+		om.Config = &flaps.MachineOverviewConfig{Image: m.Config.Image, Guest: m.Config.Guest, Metadata: m.Config.Metadata}
+	}
+	return om
+}
+
+// ListVolumesByOrg returns every volume across the apps the org slug owns,
+// with its app's name, sorted by ID.
+func (s *Store) ListVolumesByOrg(org string) []flaps.OrgVolume {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	var out []flaps.Volume
+	out := []flaps.OrgVolume{}
 	for _, e := range s.apps {
 		if e.app.Organization.Slug != org {
 			continue
 		}
 		for _, v := range e.volumes {
-			out = append(out, *cloneVolume(v))
+			out = append(out, flaps.OrgVolume{Volume: *cloneVolume(v), AppName: e.app.Name})
 		}
 	}
-	if out == nil {
-		out = []flaps.Volume{}
-	}
-	slices.SortFunc(out, func(a, b flaps.Volume) int { return strings.Compare(a.ID, b.ID) })
+	slices.SortFunc(out, func(a, b flaps.OrgVolume) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }

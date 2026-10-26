@@ -80,11 +80,6 @@ func TestListsAreSorted(t *testing.T) {
 			h.mustJSON(b, &r)
 			return mapKeys(r.Secrets, func(s flaps.AppSecret) string { return s.Name })
 		},
-		"/v1/orgs/personal/machines": func(b []byte) []string {
-			var r []flaps.Machine
-			h.mustJSON(b, &r)
-			return mapKeys(r, func(m flaps.Machine) string { return m.ID })
-		},
 	}
 	for path, keysOf := range keys {
 		_, body := h.do(http.MethodGet, path, nil, nil)

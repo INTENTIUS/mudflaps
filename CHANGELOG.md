@@ -94,6 +94,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   nothing: start, stop, restart, suspend, update, exec, signal, ps and a
   destroy without `force` on a machine; extend, snapshot and delete on a
   volume. Reads and a forced destroy still work.
+- `GET /v1/orgs/{org}/machines` and `/volumes` answer the spec's objects
+  instead of bare arrays: machine overviews (with `app_name`, `version` and a
+  reduced config) oldest `updated_at` first with `next_cursor`,
+  `last_machine_id`, `last_updated_at` and `error_regions`, and volumes (with
+  `app_name`) with `next_cursor` and `last_volume_id`. Both page with `limit`
+  (default and cap 1000); the machine list takes `updated_after`.
 
 ### Fixed
 
