@@ -424,7 +424,6 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		State:      initialState,
 		Region:     defaultString(req.Region, "local"),
 		InstanceID: instance,
-		PrivateIP:  "fdaa:0:0:a7b:0:1::",
 		Config:     req.Config,
 		CreatedAt:  now,
 		UpdatedAt:  now,

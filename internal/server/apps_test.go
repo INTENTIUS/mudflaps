@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"net/netip"
 	"testing"
 
 	"github.com/intentius/mudflaps/internal/flaps"
@@ -153,5 +154,38 @@ func TestAppShapeMatchesSpec(t *testing.T) {
 	h.mustJSON(body, &got)
 	if got.MachineCount != 1 || got.VolumeCount != 1 || got.ID != web.ID {
 		t.Fatalf("GET app after a machine and a volume = %s, want counts 1/1", body)
+	}
+}
+
+// TestMachinePrivateIPsLiveInTheAppNetwork: each machine's private_ip is a
+// distinct address inside its app's network_cidr.
+func TestMachinePrivateIPsLiveInTheAppNetwork(t *testing.T) {
+	h := newHarness(t)
+	seen := map[string]bool{}
+	for _, c := range []struct{ app, network string }{{"web", ""}, {"api", ""}, {"blue", "blue"}} {
+		code, app, out := h.createAppRaw(map[string]any{"name": c.app, "org_slug": "acme", "network": c.network})
+		if code != http.StatusCreated {
+			t.Fatalf("create app: %d %s", code, out)
+		}
+		prefix, err := netip.ParsePrefix(app.NetworkCIDR)
+		if err != nil {
+			t.Fatalf("network_cidr %q: %v", app.NetworkCIDR, err)
+		}
+		for range 2 {
+			code, body := h.do(http.MethodPost, "/v1/apps/"+c.app+"/machines", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx"}}, nil)
+			if code != http.StatusOK {
+				t.Fatalf("create machine: %d %s", code, body)
+			}
+			var m flaps.Machine
+			h.mustJSON(body, &m)
+			addr, err := netip.ParseAddr(m.PrivateIP)
+			if err != nil || !prefix.Contains(addr) {
+				t.Fatalf("machine in %s: private_ip %q not inside %s", c.app, m.PrivateIP, app.NetworkCIDR)
+			}
+			if seen[m.PrivateIP] {
+				t.Fatalf("private_ip %s handed out twice", m.PrivateIP)
+			}
+			seen[m.PrivateIP] = true
+		}
 	}
 }

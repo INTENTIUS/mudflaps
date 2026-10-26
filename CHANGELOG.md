@@ -113,6 +113,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `config.mounts` of the app's machines: set when a machine that mounts the
   volume is created or updated, cleared when the mount is dropped or the
   machine is destroyed.
+- Every machine had the same `private_ip`. Each now gets a distinct address
+  inside its app's `network_cidr`.
 
 ## [0.5.0] - 2026-07-16
 

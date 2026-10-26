@@ -188,8 +188,9 @@ An app reads back with the spec's App shape: an opaque `id`, an
 `internal_numeric_id`; the name is the slug, since mudflaps knows no
 organization names), `status`, `network` and its `network_cidr` (one `/48` per
 organization and network, `fdaa:0:N::/48`), and `machine_count` and
-`volume_count` computed at read time. Machine `private_ip`s are not yet drawn
-from that range.
+`volume_count` computed at read time. Each machine's `private_ip` is a distinct
+address inside its app's `network_cidr` (`fdaa:0:N:a7b::K`); nothing routes
+to it.
 
 The spec gives the create response as `{id, created_at}`; mudflaps answers with
 the whole App, which carries the `id` and is what fly-go decodes it into.

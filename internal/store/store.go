@@ -4,8 +4,10 @@
 package store
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
@@ -51,6 +53,8 @@ type Store struct {
 	lastAppID int64
 	orgIDs    map[string]int64
 	networks  map[string]int
+	// lastMachineIP numbers machines' private IPs, unique across networks.
+	lastMachineIP uint32
 }
 
 type appEntry struct {
@@ -153,6 +157,21 @@ func (s *Store) identify(app *flaps.App) {
 	}
 }
 
+// privateIP allocates a machine's 6PN address inside the app network's /48:
+// the network prefix, then a:7b (a host-like group, as in Fly's addresses),
+// then a counter in the last 32 bits. Callers must hold s.mu.
+func (s *Store) privateIP(cidr string) string {
+	prefix, err := netip.ParsePrefix(cidr)
+	if err != nil || !prefix.Addr().Is6() {
+		return ""
+	}
+	s.lastMachineIP++
+	b := prefix.Masked().Addr().As16()
+	b[6], b[7] = 0x0a, 0x7b
+	binary.BigEndian.PutUint32(b[12:], s.lastMachineIP)
+	return netip.AddrFrom16(b).String()
+}
+
 // view returns the app as read: its record plus the counts computed from the
 // entry. Callers must hold s.mu.
 func (e *appEntry) view() flaps.App {
@@ -239,6 +258,9 @@ func (s *Store) CreateMachine(app string, m flaps.Machine) (flaps.Machine, error
 	}
 	if err := e.checkMounts(&m, nil); err != nil {
 		return flaps.Machine{}, err
+	}
+	if m.PrivateIP == "" {
+		m.PrivateIP = s.privateIP(e.app.NetworkCIDR)
 	}
 	stored := cloneMachine(&m)
 	e.machines[m.ID] = stored
