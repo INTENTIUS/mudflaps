@@ -100,6 +100,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `last_machine_id`, `last_updated_at` and `error_regions`, and volumes (with
   `app_name`) with `next_cursor` and `last_volume_id`. Both page with `limit`
   (default and cap 1000); the machine list takes `updated_after`.
+- Destroying a machine that is already `destroying` succeeds without doing
+  anything, as the spec describes (it answered `412` without `force`).
 
 ### Fixed
 

@@ -52,6 +52,17 @@ A bare `DELETE` destroys only a machine at rest — `stopped`, `suspended` or
 or `archived`). Any other state, `created` and the transient states included,
 answers `412` with a `failed_precondition: …` message, as on Fly, unless the
 request carries `?force=true`; `?kill=true`, which fly-go sends, counts too.
+Destroying a machine that is already `destroying` succeeds without doing
+anything, as the spec describes; once reaped the machine is gone, so a further
+`DELETE` answers `404` where Fly, which keeps `destroyed` machines for a while,
+would succeed.
+
+A destroy answers `200 {}`, while the spec's response is `{"ok": true}`.
+mudflaps keeps `{}` on purpose: upstream's `TestResponseShapesMatchFlaps`
+asks for an empty object with no `ok` member. That assertion runs
+against a machine the test holds a lease on, so it sees the `409`, never a
+successful body; `TestDestroyBody` pins the `{}` of a real destroy. fly-go
+ignores the body either way.
 
 ## Deploy-failure injection
 

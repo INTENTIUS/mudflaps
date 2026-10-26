@@ -572,12 +572,19 @@ var destroyableWithoutForce = map[flaps.MachineState]bool{
 	flaps.StateFailed:    true,
 }
 
+// errAlreadyDestroying marks a destroy of a machine that is already being
+// destroyed: the spec makes it succeed without doing anything.
+var errAlreadyDestroying = errors.New("machine is already destroying")
+
 // errNotStopped is the failed precondition of a destroy without force.
 var errNotStopped = errors.New("failed_precondition: unable to destroy machine, not currently stopped, suspended, failed, pending or archived")
 
 // deleteMachine destroys a machine. One that is not at rest (stopped,
 // suspended, failed) needs ?force=true — or ?kill=true, the parameter fly-go
-// sends — and is otherwise refused with 412, as on Fly.
+// sends — and is otherwise refused with 412, as on Fly. A machine already
+// destroying is a no-op success. The body is {} rather than the spec's
+// {"ok": true}: upstream's TestResponseShapesMatchFlaps pins it (see
+// docs/fidelity.md).
 func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
@@ -585,6 +592,9 @@ func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	force := queryBool(r, "force") || queryBool(r, "kill")
 	_, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if m.State == flaps.StateDestroying {
+			return errAlreadyDestroying
+		}
 		if !force && !destroyableWithoutForce[m.State] {
 			return errNotStopped
 		}
@@ -597,6 +607,10 @@ func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 		m.State = flaps.StateDestroying
 		return nil
 	})
+	if errors.Is(err, errAlreadyDestroying) {
+		writeJSON(w, http.StatusOK, struct{}{})
+		return
+	}
 	if errors.Is(err, errNotStopped) {
 		s.writeError(w, http.StatusPreconditionFailed, err.Error())
 		return

@@ -58,3 +58,40 @@ func TestDestroyNeedsForceUnlessAtRest(t *testing.T) {
 		t.Fatalf("DELETE?kill=true = %d %s, want 200", code, body)
 	}
 }
+
+// TestDestroyBody pins what a destroy answers: 200 with {} (the spec says
+// {"ok": true}; upstream's TestResponseShapesMatchFlaps asks for {}, see
+// docs/fidelity.md), and a destroy of a machine already destroying succeeds
+// without doing anything, as the spec describes.
+func TestDestroyBody(t *testing.T) {
+	h, rec := newRecordingHarness(t)
+	m := h.createStartedMachine("demo")
+	base := "/v1/apps/demo/machines/" + m.ID
+
+	code, body := h.do(http.MethodDelete, base+"?force=true", nil, nil)
+	if code != http.StatusOK || strings.TrimSpace(string(body)) != "{}" {
+		t.Fatalf("destroy = %d %q, want 200 {}", code, body)
+	}
+	destroys := func() int {
+		n := 0
+		for _, c := range rec.log() {
+			if strings.HasPrefix(c, "Destroy ") {
+				n++
+			}
+		}
+		return n
+	}
+	for _, q := range []string{"", "?force=true"} {
+		code, body := h.do(http.MethodDelete, base+q, nil, nil)
+		if code != http.StatusOK || strings.TrimSpace(string(body)) != "{}" {
+			t.Fatalf("destroy%s of a destroying machine = %d %s, want 200 {}", q, code, body)
+		}
+	}
+	if n := destroys(); n != 1 {
+		t.Fatalf("backend Destroy calls = %d, want 1 (repeats are no-ops)", n)
+	}
+	h.clk.Advance(time.Hour)
+	if code, _ := h.do(http.MethodDelete, base, nil, nil); code != http.StatusNotFound {
+		t.Fatalf("destroy after reap = %d, want 404 (mudflaps reaps destroyed machines)", code)
+	}
+}
