@@ -16,6 +16,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
   startup. `/_mudflaps/health` reports the running backend.
 
+### Changed
+
+- `services[].autostop` answers like real Fly: `"off"` and `"stop"` read back
+  as the legacy booleans `false` and `true`, as the Machines API still does for
+  older clients; `"suspend"` and booleans read back unchanged.
+
 ### Fixed
 
 - A machine's `config` now reads back as the client sent it. Members mudflaps
@@ -24,9 +30,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `checks`, `ports[].force_https`/`tls_options`/`http_options`, extra `guest`,
   `restart` and `mounts` members, and anything the API adds later — were
   dropped on decode, so a deployed config looked drifted on every read. They
-  are now kept verbatim on the object they belong to (`autostop` keeps its
-  string or boolean form) and echoed by create, get, list, org list and update;
-  an update still replaces the config whole.
+  are now kept verbatim on the object they belong to and echoed by create,
+  get, list, org list and update; an update still replaces the config whole.
 
 ## [0.5.0] - 2026-07-16
 

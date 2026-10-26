@@ -108,22 +108,32 @@ func TestMachineConfigRoundTripsUnmodelledMembers(t *testing.T) {
 }
 
 // autostop is a string in the spec ("off"|"stop"|"suspend") and a boolean in
-// older clients; either form reads back exactly as sent.
-func TestAutostopKeepsTheFormSent(t *testing.T) {
-	for _, form := range []string{`"off"`, `"stop"`, `"suspend"`, `true`, `false`} {
-		in := `{"services":[{"internal_port":80,"autostop":` + form + `}]}`
-		var c MachineConfig
-		if err := json.Unmarshal([]byte(in), &c); err != nil {
+// older clients. Extra keeps the form sent; the encoding answers like real
+// flaps, which still uses booleans for "off" and "stop".
+func TestAutostopAnswersLikeFly(t *testing.T) {
+	for _, c := range []struct{ sent, answered string }{
+		{`"off"`, `false`},
+		{`"stop"`, `true`},
+		{`"suspend"`, `"suspend"`},
+		{`true`, `true`},
+		{`false`, `false`},
+	} {
+		in := `{"services":[{"internal_port":80,"autostop":` + c.sent + `}]}`
+		var cfg MachineConfig
+		if err := json.Unmarshal([]byte(in), &cfg); err != nil {
 			t.Fatalf("Unmarshal(%s): %v", in, err)
 		}
-		if got := c.Services[0].Extra["autostop"]; !bytes.Equal(got, []byte(form)) {
-			t.Fatalf("autostop kept as %s, want %s", got, form)
+		if got := cfg.Services[0].Extra["autostop"]; !bytes.Equal(got, []byte(c.sent)) {
+			t.Fatalf("autostop stored as %s, want %s", got, c.sent)
 		}
-		out, err := json.Marshal(c)
+		out, err := json.Marshal(cfg)
 		if err != nil {
 			t.Fatalf("Marshal: %v", err)
 		}
-		assertJSONEqual(t, out, in)
+		assertJSONEqual(t, out, `{"services":[{"internal_port":80,"autostop":`+c.answered+`}]}`)
+		if got := cfg.Services[0].Extra["autostop"]; !bytes.Equal(got, []byte(c.sent)) {
+			t.Fatalf("encoding changed the stored autostop to %s", got)
+		}
 	}
 }
 

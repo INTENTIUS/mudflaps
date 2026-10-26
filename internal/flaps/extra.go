@@ -177,10 +177,28 @@ func (s *Service) UnmarshalJSON(data []byte) error {
 	return decodeWithExtra(data, (*service)(s), &s.Extra)
 }
 
-// MarshalJSON encodes a service with its Extra members.
+// legacyAutostop maps the autostop strings real flaps still answers with the
+// legacy booleans, for backward compatibility with older clients.
+var legacyAutostop = map[string]json.RawMessage{
+	"off":  json.RawMessage("false"),
+	"stop": json.RawMessage("true"),
+}
+
+// MarshalJSON encodes a service with its Extra members. Like real flaps, it
+// answers an autostop of "off" or "stop" with the legacy booleans false and
+// true; "suspend" and booleans read back unchanged. Extra itself keeps the form
+// the client sent.
 func (s Service) MarshalJSON() ([]byte, error) {
 	type service Service
-	return encodeWithExtra(service(s), s.Extra)
+	extra := s.Extra
+	var autostop string
+	if json.Unmarshal(extra["autostop"], &autostop) == nil {
+		if legacy, ok := legacyAutostop[autostop]; ok {
+			extra = maps.Clone(extra)
+			extra["autostop"] = legacy
+		}
+	}
+	return encodeWithExtra(service(s), extra)
 }
 
 // UnmarshalJSON decodes a port, keeping unmodelled members in Extra.

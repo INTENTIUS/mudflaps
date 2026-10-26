@@ -77,16 +77,16 @@ later — is kept verbatim on the object it belongs to and written back
 unchanged by create, get, list and update. An update replaces the whole config,
 as on Fly.
 
-Two details follow real Fly's own types rather than the bytes sent:
+Three details follow real Fly rather than the bytes sent:
 
 - Modelled fields carry fly-go's `omitempty`, so a zero value such as
   `"max_retries": 0` is not echoed.
 - Member names of modelled fields match case-insensitively (`"Image"` fills
   `image` and reads back as `image`).
-
-One known difference: `services[].autostop` is echoed in the form sent, while
-real Fly answers `"off"` and `"stop"` with the legacy booleans `false` and
-`true` (the OpenAPI spec documents this for backward compatibility).
+- `services[].autostop` answers like real Fly: `"off"` and `"stop"` come back
+  as the legacy booleans `false` and `true` (the OpenAPI spec keeps them for
+  backward compatibility), `"suspend"` stays a string, and a boolean sent by
+  an older client reads back unchanged.
 
 ## Leases and nonces
 

@@ -66,15 +66,25 @@ func assertConfig(t *testing.T, where string, got, want any) {
 	}
 }
 
+// answeredConfig is sentConfig as real flaps answers it: autostop "off" comes
+// back as the legacy boolean false.
+func answeredConfig(t *testing.T) map[string]any {
+	t.Helper()
+	cfg := decodeAny(t, []byte(sentConfig)).(map[string]any)
+	cfg["services"].([]any)[0].(map[string]any)["autostop"] = false
+	return cfg
+}
+
 // TestMachineConfigRoundTripsThroughAPI: what the client sends as config is
 // what every read returns — create response, GET, list, org list — and an
-// update replaces it whole.
+// update replaces it whole. The one rewrite is real flaps' own: autostop
+// "off"/"stop" answer as booleans.
 func TestMachineConfigRoundTripsThroughAPI(t *testing.T) {
 	h := newHarness(t)
 	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{AppName: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
 		t.Fatalf("create app: %d %s", code, body)
 	}
-	want := decodeAny(t, []byte(sentConfig))
+	want := any(answeredConfig(t))
 
 	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", map[string]any{
 		"region": "iad",
@@ -107,7 +117,7 @@ func TestMachineConfigRoundTripsThroughAPI(t *testing.T) {
 		t.Fatalf("set metadata: %d %s", code, body)
 	}
 	_, body = h.do(http.MethodGet, base, nil, nil)
-	withMetadata := decodeAny(t, []byte(sentConfig)).(map[string]any)
+	withMetadata := answeredConfig(t)
 	withMetadata["metadata"] = map[string]any{"owner": "tests"}
 	assertConfig(t, "GET after metadata write", configOf(t, body), withMetadata)
 

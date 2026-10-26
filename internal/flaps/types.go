@@ -157,7 +157,8 @@ type Service struct {
 
 	// Extra holds the service members not modelled above (autostop,
 	// autostart, min_machines_running, checks, concurrency, …). autostop
-	// keeps whichever form the client sent: a string or a legacy boolean.
+	// is stored in the form the client sent and answered like real flaps
+	// (see Service.MarshalJSON).
 	Extra Extra `json:"-"`
 }
 
