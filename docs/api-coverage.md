@@ -12,12 +12,12 @@ rather than a misleading success.
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET | `/v1/apps` | List apps. |
+| GET | `/v1/apps` | List an organization's apps (`org_slug` required; pages with `limit`/`cursor`). |
 | POST | `/v1/apps` | Create an app (`name` or `app_name`, `network`, `idempotency_key`). |
 | GET | `/v1/apps/{app}` | Get an app. |
 | DELETE | `/v1/apps/{app}` | Delete an app and its machines. |
 | POST | `/v1/apps/{app}/machines` | Create a machine; starts the lifecycle (`skip_launch` rests at `created`). |
-| GET | `/v1/apps/{app}/machines` | List machines. |
+| GET | `/v1/apps/{app}/machines` | List machines (pages with `limit`; cursor in `fly-next-cursor`). |
 | GET | `/v1/apps/{app}/machines/{id}` | Get a machine. |
 | POST | `/v1/apps/{app}/machines/{id}` | Update a machine; churns `instance_id`. |
 | DELETE | `/v1/apps/{app}/machines/{id}` | Destroy a machine (reaped once settled); `412` unless stopped, suspended or failed, or `?force=true`. |
@@ -38,7 +38,7 @@ rather than a misleading success.
 | GET | `/v1/apps/{app}/machines/{id}/lease` | Read the active lease. |
 | POST | `/v1/apps/{app}/machines/{id}/lease` | Acquire or refresh a lease. |
 | DELETE | `/v1/apps/{app}/machines/{id}/lease` | Release a lease. |
-| GET | `/v1/apps/{app}/volumes` | List volumes. |
+| GET | `/v1/apps/{app}/volumes` | List volumes (pages with `limit`; cursor in `fly-next-cursor`). |
 | POST | `/v1/apps/{app}/volumes` | Create a volume. |
 | GET | `/v1/apps/{app}/volumes/{vol}` | Get a volume. |
 | PUT | `/v1/apps/{app}/volumes/{vol}/extend` | Grow a volume (never shrink); answers `{needs_restart, volume}`. |
@@ -52,7 +52,7 @@ rather than a misleading success.
 | GET | `/v1/apps/{app}/ip_assignments` | List allocated IPs. |
 | POST | `/v1/apps/{app}/ip_assignments` | Allocate an IP. |
 | DELETE | `/v1/apps/{app}/ip_assignments/{ip}` | Release an IP (`204`). |
-| GET | `/v1/apps/{app}/certificates` | List certificates. |
+| GET | `/v1/apps/{app}/certificates` | List certificates (always paged: 25 by default, at most 500; `filter`). |
 | POST | `/v1/apps/{app}/certificates` | Add a certificate (shape only; no real ACME). |
 | GET | `/v1/apps/{app}/certificates/{hostname}` | Get a certificate. |
 | DELETE | `/v1/apps/{app}/certificates/{hostname}` | Delete a certificate (`204`). |

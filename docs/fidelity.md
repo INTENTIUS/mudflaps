@@ -189,6 +189,29 @@ app after the change; the spec does not say whether real Fly lists all of them
 or only the ones the batch touched. The deprecated `Version` member the spec
 still shows next to `version` is not sent.
 
+## Lists and pagination
+
+Every list answers in a stable order: apps, secrets and certificates by name,
+machines and volumes by ID, IP assignments by address. Pagination follows the
+spec, with opaque cursors that survive inserts and deletes between pages:
+
+- `GET /v1/apps` requires `org_slug` (`400` without it) and lists that
+  organization's apps. With `?limit=` it pages, giving the next page's
+  `next_cursor` in the body; `total_apps` always counts every match. The
+  `app_role` filter is not modeled.
+- `GET .../certificates` always pages, as Fly does: `limit` defaults to 25 and
+  is capped at 500, `next_cursor` is absent on the last page, `total_count`
+  counts every page, and `filter` keeps hostnames that contain it.
+- `GET .../machines` and `GET .../volumes` answer everything at once unless
+  `?limit=` (1–1000) is given; the next page's cursor then comes in the
+  `fly-next-cursor` header. A cursor without a limit is a `400`.
+
+A malformed limit or cursor is a `400`. Cursors never expire (Fly's expire
+after 30 minutes). The machine list's filters (`state`, `region`,
+`metadata.{key}`, `include_deleted`, `summary`) are not modeled, and the org
+lists (`/v1/orgs/{org}/machines`, `/v1/orgs/{org}/volumes`) still answer a
+bare array where the spec has an object with `next_cursor`.
+
 ## Errors
 
 Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A

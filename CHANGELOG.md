@@ -25,6 +25,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `auto_backup_enabled` (default `true`), `require_unique_zone` (default
   `true`: same-named volumes land in different zones) and
   `unique_zone_app_wide`.
+- Pagination as in the spec: the certificate list always pages (25 by
+  default, at most 500, `next_cursor`, `total_count`, `filter`); the app list
+  pages with `limit`/`cursor` (`next_cursor`, `total_apps`); the machine and
+  volume lists page with `limit` and return the cursor in the
+  `fly-next-cursor` header.
 
 ### Changed
 
@@ -55,6 +60,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   suspended or failed with `412` and a `failed_precondition` message, as Fly
   does, unless the request carries `?force=true` (or `?kill=true`, which
   fly-go sends). It used to destroy a machine in any state.
+- Lists answer in a stable order (apps, secrets, certificates by name;
+  machines and volumes by ID; IPs by address) instead of Go's random map
+  order.
+- `GET /v1/apps` requires `org_slug`, as in the spec, and lists only that
+  organization's apps.
 
 ### Fixed
 

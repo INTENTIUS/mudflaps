@@ -6,6 +6,8 @@ package store
 import (
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/intentius/mudflaps/internal/flaps"
@@ -173,7 +175,7 @@ func (s *Store) GetApp(name string) (flaps.App, error) {
 	return e.view(), nil
 }
 
-// ListApps returns every app in an unspecified order.
+// ListApps returns every app, sorted by name.
 func (s *Store) ListApps() []flaps.App {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -181,6 +183,7 @@ func (s *Store) ListApps() []flaps.App {
 	for _, e := range s.apps {
 		out = append(out, e.view())
 	}
+	slices.SortFunc(out, func(a, b flaps.App) int { return strings.Compare(a.Name, b.Name) })
 	return out
 }
 
@@ -228,7 +231,7 @@ func (s *Store) GetMachine(app, id string) (flaps.Machine, error) {
 	return *cloneMachine(m), nil
 }
 
-// ListMachines returns copies of every machine under an app.
+// ListMachines returns copies of every machine under an app, sorted by ID.
 func (s *Store) ListMachines(app string) ([]flaps.Machine, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -240,6 +243,7 @@ func (s *Store) ListMachines(app string) ([]flaps.Machine, error) {
 	for _, m := range e.machines {
 		out = append(out, *cloneMachine(m))
 	}
+	slices.SortFunc(out, func(a, b flaps.Machine) int { return strings.Compare(a.ID, b.ID) })
 	return out, nil
 }
 
@@ -469,7 +473,7 @@ func (s *Store) GetVolume(app, id string) (flaps.Volume, error) {
 	return *cloneVolume(v), nil
 }
 
-// ListVolumes returns copies of every volume under an app.
+// ListVolumes returns copies of every volume under an app, sorted by ID.
 func (s *Store) ListVolumes(app string) ([]flaps.Volume, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -481,6 +485,7 @@ func (s *Store) ListVolumes(app string) ([]flaps.Volume, error) {
 	for _, v := range e.volumes {
 		out = append(out, *cloneVolume(v))
 	}
+	slices.SortFunc(out, func(a, b flaps.Volume) int { return strings.Compare(a.ID, b.ID) })
 	return out, nil
 }
 
@@ -569,7 +574,7 @@ func (s *Store) GetSecret(app, name string) (flaps.AppSecret, error) {
 	return *cloneSecret(sec), nil
 }
 
-// ListSecrets returns every secret's metadata (never values).
+// ListSecrets returns every secret's metadata (never values), sorted by name.
 func (s *Store) ListSecrets(app string) ([]flaps.AppSecret, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -581,13 +586,14 @@ func (s *Store) ListSecrets(app string) ([]flaps.AppSecret, error) {
 	for _, sec := range e.secrets {
 		out = append(out, *cloneSecret(sec))
 	}
+	slices.SortFunc(out, func(a, b flaps.AppSecret) int { return strings.Compare(a.Name, b.Name) })
 	return out, nil
 }
 
 // UpdateSecrets applies a batch atomically under one version bump: each name
 // maps to the digest to store, or to nil to delete that secret (deleting one
 // that does not exist is a no-op). It returns every secret's metadata after the
-// change and the new version.
+// change, sorted by name, and the new version.
 func (s *Store) UpdateSecrets(app string, digests map[string]*string, now string) ([]flaps.AppSecret, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -612,6 +618,7 @@ func (s *Store) UpdateSecrets(app string, digests map[string]*string, now string
 	for _, sec := range e.secrets {
 		out = append(out, *cloneSecret(sec))
 	}
+	slices.SortFunc(out, func(a, b flaps.AppSecret) int { return strings.Compare(a.Name, b.Name) })
 	return out, e.secretsVer, nil
 }
 
@@ -660,7 +667,7 @@ func (s *Store) AssignIP(app string, ip flaps.IPAssignment) (flaps.IPAssignment,
 	return stored, nil
 }
 
-// ListIPs returns every IP assignment for an app.
+// ListIPs returns every IP assignment for an app, sorted by address.
 func (s *Store) ListIPs(app string) ([]flaps.IPAssignment, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -672,6 +679,7 @@ func (s *Store) ListIPs(app string) ([]flaps.IPAssignment, error) {
 	for _, ip := range e.ips {
 		out = append(out, *ip)
 	}
+	slices.SortFunc(out, func(a, b flaps.IPAssignment) int { return strings.Compare(a.IP, b.IP) })
 	return out, nil
 }
 
@@ -720,7 +728,7 @@ func (s *Store) GetCertificate(app, hostname string) (flaps.CertificateDetailRes
 	return *c, nil
 }
 
-// ListCertificates returns every certificate for an app.
+// ListCertificates returns every certificate for an app, sorted by hostname.
 func (s *Store) ListCertificates(app string) ([]flaps.CertificateDetailResponse, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -732,6 +740,7 @@ func (s *Store) ListCertificates(app string) ([]flaps.CertificateDetailResponse,
 	for _, c := range e.certs {
 		out = append(out, *c)
 	}
+	slices.SortFunc(out, func(a, b flaps.CertificateDetailResponse) int { return strings.Compare(a.Hostname, b.Hostname) })
 	return out, nil
 }
 
@@ -752,7 +761,8 @@ func (s *Store) DeleteCertificate(app, hostname string) error {
 
 // ---- org-scoped listing ----
 
-// ListMachinesByOrg flattens machines across every app owned by the org slug.
+// ListMachinesByOrg flattens machines across every app owned by the org slug,
+// sorted by ID.
 func (s *Store) ListMachinesByOrg(org string) []flaps.Machine {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -768,10 +778,12 @@ func (s *Store) ListMachinesByOrg(org string) []flaps.Machine {
 	if out == nil {
 		out = []flaps.Machine{}
 	}
+	slices.SortFunc(out, func(a, b flaps.Machine) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }
 
-// ListVolumesByOrg flattens volumes across every app owned by the org slug.
+// ListVolumesByOrg flattens volumes across every app owned by the org slug,
+// sorted by ID.
 func (s *Store) ListVolumesByOrg(org string) []flaps.Volume {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -787,5 +799,6 @@ func (s *Store) ListVolumesByOrg(org string) []flaps.Volume {
 	if out == nil {
 		out = []flaps.Volume{}
 	}
+	slices.SortFunc(out, func(a, b flaps.Volume) int { return strings.Compare(a.ID, b.ID) })
 	return out
 }

@@ -244,6 +244,10 @@ type CreateAppRequest struct {
 // ListAppsResponse is the body of GET /v1/apps.
 type ListAppsResponse struct {
 	Apps []App `json:"apps"`
+	// NextCursor is set while more apps remain (only with ?limit=).
+	NextCursor string `json:"next_cursor,omitempty"`
+	// TotalApps counts the matching apps across all pages.
+	TotalApps int `json:"total_apps"`
 }
 
 // MachineLease is the envelope returned by the lease endpoints.
@@ -319,7 +323,10 @@ type CertificateSummary struct {
 // ListCertificatesResponse is the GET .../certificates response.
 type ListCertificatesResponse struct {
 	Certificates []CertificateSummary `json:"certificates"`
-	TotalCount   int                  `json:"total_count,omitempty"`
+	// NextCursor is set while more certificates remain.
+	NextCursor string `json:"next_cursor,omitempty"`
+	// TotalCount counts the matching certificates across all pages.
+	TotalCount int `json:"total_count"`
 }
 
 // CertificateDetailResponse is the GET/POST .../certificates[/{hostname}]

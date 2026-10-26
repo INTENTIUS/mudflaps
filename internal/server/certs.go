@@ -3,6 +3,7 @@ package server
 import (
 	"errors"
 	"net/http"
+	"strings"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
@@ -11,17 +12,33 @@ import (
 // Certificates model the flaps API shape, not real ACME issuance: a new
 // certificate is "pending" and unconfigured (DNS isn't validated here).
 
+// listCertificates always pages, as flaps does (#71): ?limit= defaults to 25
+// and is capped at 500, ?cursor= takes the previous next_cursor, ?filter=
+// keeps hostnames containing it, and total_count counts every match.
 func (s *Server) listCertificates(w http.ResponseWriter, r *http.Request) {
+	p, err := parsePage(r, 25, 500, true, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
 	certs, err := s.store.ListCertificates(r.PathValue("app"))
 	if errors.Is(err, store.ErrAppNotFound) {
 		s.writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
-	summaries := make([]flaps.CertificateSummary, 0, len(certs))
+	filter := r.URL.Query().Get("filter")
+	matching := make([]flaps.CertificateDetailResponse, 0, len(certs))
 	for _, c := range certs {
+		if strings.Contains(c.Hostname, filter) {
+			matching = append(matching, c)
+		}
+	}
+	page, next := paginate(matching, func(c flaps.CertificateDetailResponse) string { return c.Hostname }, p)
+	summaries := make([]flaps.CertificateSummary, 0, len(page))
+	for _, c := range page {
 		summaries = append(summaries, flaps.CertificateSummary{Hostname: c.Hostname, Status: c.Status})
 	}
-	writeJSON(w, http.StatusOK, flaps.ListCertificatesResponse{Certificates: summaries, TotalCount: len(summaries)})
+	writeJSON(w, http.StatusOK, flaps.ListCertificatesResponse{Certificates: summaries, NextCursor: next, TotalCount: len(matching)})
 }
 
 func (s *Server) createCertificate(w http.ResponseWriter, r *http.Request) {

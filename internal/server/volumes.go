@@ -11,13 +11,25 @@ import (
 	"github.com/intentius/mudflaps/internal/store"
 )
 
+// listVolumes answers the app's volumes sorted by ID, all at once unless
+// ?limit= (1–1000) asks for pages; the next page's cursor is then in the
+// fly-next-cursor header.
 func (s *Server) listVolumes(w http.ResponseWriter, r *http.Request) {
+	p, err := parsePage(r, 0, 1000, false, true)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor: limit must be between 1 and 1000, and a cursor requires it")
+		return
+	}
 	vols, err := s.store.ListVolumes(r.PathValue("app"))
 	if errors.Is(err, store.ErrAppNotFound) {
 		s.writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, vols)
+	page, next := paginate(vols, func(v flaps.Volume) string { return v.ID }, p)
+	if next != "" {
+		w.Header().Set(NextCursorHeader, next)
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {

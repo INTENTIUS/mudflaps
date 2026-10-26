@@ -5,8 +5,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"net/http"
-	"slices"
-	"strings"
 	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
@@ -87,7 +85,6 @@ func (s *Server) updateSecrets(w http.ResponseWriter, r *http.Request) {
 	if s.handleSecretLookup(w, err) {
 		return
 	}
-	slices.SortFunc(secs, func(a, b flaps.AppSecret) int { return strings.Compare(a.Name, b.Name) })
 	writeJSON(w, http.StatusOK, flaps.UpdateAppSecretsResp{Secrets: secs, Version: version})
 }
 

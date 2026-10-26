@@ -259,8 +259,27 @@ func (s *Server) routes() {
 
 // ---- apps ----
 
-func (s *Server) listApps(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, flaps.ListAppsResponse{Apps: s.store.ListApps()})
+// listApps handles GET /v1/apps?org_slug=: the org's apps, sorted by name, in
+// one response unless ?limit= asks for pages (next_cursor in the body).
+func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
+	org := r.URL.Query().Get("org_slug")
+	if org == "" {
+		s.writeError(w, http.StatusBadRequest, "org_slug is required")
+		return
+	}
+	p, err := parsePage(r, 0, 0, false, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
+	apps := []flaps.App{}
+	for _, app := range s.store.ListApps() {
+		if app.Organization.Slug == org {
+			apps = append(apps, app)
+		}
+	}
+	page, next := paginate(apps, func(a flaps.App) string { return a.Name }, p)
+	writeJSON(w, http.StatusOK, flaps.ListAppsResponse{Apps: page, NextCursor: next, TotalApps: len(apps)})
 }
 
 // createApp handles POST /v1/apps. The name comes from `name` (or the older
@@ -408,13 +427,25 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, created)
 }
 
+// listMachines answers the app's machines sorted by ID, all at once unless
+// ?limit= (1–1000) asks for pages; the next page's cursor is then in the
+// fly-next-cursor header.
 func (s *Server) listMachines(w http.ResponseWriter, r *http.Request) {
+	p, err := parsePage(r, 0, 1000, false, true)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor: limit must be between 1 and 1000, and a cursor requires it")
+		return
+	}
 	machines, err := s.store.ListMachines(r.PathValue("app"))
 	if errors.Is(err, store.ErrAppNotFound) {
 		s.writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, machines)
+	page, next := paginate(machines, func(m flaps.Machine) string { return m.ID }, p)
+	if next != "" {
+		w.Header().Set(NextCursorHeader, next)
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) getMachine(w http.ResponseWriter, r *http.Request) {
