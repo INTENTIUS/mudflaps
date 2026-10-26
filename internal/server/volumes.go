@@ -78,6 +78,7 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		SnapshotRetention: retention,
 		AutoBackupEnabled: autoBackup,
 		CreatedAt:         s.clk.Now().UTC().Format(time.RFC3339Nano),
+		HostStatus:        flaps.HostStatusOK,
 	}
 	policy := store.UniqueZoneForName // require_unique_zone defaults to true
 	switch {

@@ -75,6 +75,23 @@ injected clock. Real flaps has no such magic image; the sentinel is the single
 injection point that lets an applier exercise its failure/cancel/rollback path
 offline.
 
+## Host status injection
+
+Machines and volumes carry `host_status`, the health of their host: `ok` from
+creation. A real host can become `unknown` or `unreachable` on its own; in
+mudflaps the condition is injected through its control routes:
+
+```sh
+curl -X PUT "$BASE/_mudflaps/apps/demo/machines/$MID/host_status" -d '{"host_status":"unreachable"}'
+curl -X PUT "$BASE/_mudflaps/apps/demo/volumes/$VOL/host_status" -d '{"host_status":"unknown"}'
+```
+
+While a machine's host is not `ok`, the machine answers its config as
+`incomplete_config` and leaves `config` out, as flaps does when it cannot read
+the full config from the host; setting `ok` again brings `config` back. Other
+operations are not affected yet: a start, stop or exec on an unreachable host
+still succeeds in mudflaps, where Fly would fail it.
+
 ## Machine config
 
 A machine's `config` reads back as the client sent it. mudflaps models the

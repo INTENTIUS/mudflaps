@@ -12,7 +12,10 @@
 // so on) must match the real wire format exactly.
 package flaps
 
-import "strings"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // MachineState is the lifecycle state of a machine. Fly models three groups of
 // states: persistent resting states, transient in-flight states, and terminal
@@ -96,6 +99,38 @@ type Machine struct {
 	// routing). Surfaced to match fly-go's Machine, which emits `cordoned`;
 	// real networking isn't modeled.
 	Cordoned bool `json:"cordoned"`
+
+	// HostStatus is the health of the host the machine runs on (see
+	// HostStatusOK). When it is not "ok" the config cannot be fully read, so
+	// it is answered as IncompleteConfig instead of Config (see MarshalJSON).
+	HostStatus       HostStatus     `json:"host_status,omitempty"`
+	IncompleteConfig *MachineConfig `json:"incomplete_config,omitempty"`
+}
+
+// HostStatus is the health of the host behind a machine or volume.
+type HostStatus string
+
+// The HostStatus values the Machines API defines.
+const (
+	HostStatusOK          HostStatus = "ok"
+	HostStatusUnknown     HostStatus = "unknown"
+	HostStatusUnreachable HostStatus = "unreachable"
+)
+
+// Valid reports whether h is one of the defined host statuses.
+func (h HostStatus) Valid() bool {
+	return h == HostStatusOK || h == HostStatusUnknown || h == HostStatusUnreachable
+}
+
+// MarshalJSON encodes a machine as flaps does: while its host status is set
+// and not "ok", the config is answered as incomplete_config and config is
+// left out.
+func (m Machine) MarshalJSON() ([]byte, error) {
+	type machine Machine
+	if m.HostStatus != "" && m.HostStatus != HostStatusOK && m.Config != nil {
+		m.IncompleteConfig, m.Config = m.Config, nil
+	}
+	return json.Marshal(machine(m))
 }
 
 // MachineVersion is one entry in a machine's instance-ID history.
@@ -397,6 +432,8 @@ type Volume struct {
 	SnapshotRetention  int     `json:"snapshot_retention"`
 	AutoBackupEnabled  bool    `json:"auto_backup_enabled"`
 	CreatedAt          string  `json:"created_at"`
+	// HostStatus is the health of the host holding the volume.
+	HostStatus HostStatus `json:"host_status,omitempty"`
 }
 
 // Volume defaults Fly applies when a create request leaves them out.

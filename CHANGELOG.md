@@ -34,6 +34,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and take snapshots, which expire after the volume's `snapshot_retention`
   days on the injected clock; `snapshot_id` at volume creation restores from
   one.
+- `host_status` on machines and volumes (`ok` from creation), with control
+  routes to inject `unknown` or `unreachable`:
+  `PUT /_mudflaps/apps/{app}/machines/{id}/host_status` and
+  `PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status`. A machine whose host
+  is not `ok` answers its config as `incomplete_config`, as flaps does.
+  `/_mudflaps/health` lists these routes under `control`.
 
 ### Changed
 

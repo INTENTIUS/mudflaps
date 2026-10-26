@@ -61,7 +61,9 @@ rather than a misleading success.
 | GET | `/v1/orgs/{org}/machines` | List machines across the org's apps. |
 | GET | `/v1/orgs/{org}/volumes` | List volumes across the org's apps. |
 | GET | `/v1/platform/regions` | List Fly regions (a static, representative set). |
-| GET | `/_mudflaps/health` | Version and coverage report (mudflaps-only). |
+| GET | `/_mudflaps/health` | Version, backend and coverage report (mudflaps-only). |
+| PUT | `/_mudflaps/apps/{app}/machines/{id}/host_status` | Inject a machine's host status (mudflaps-only). |
+| PUT | `/_mudflaps/apps/{app}/volumes/{vol}/host_status` | Inject a volume's host status (mudflaps-only). |
 
 ## Roadmap
 

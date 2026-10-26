@@ -83,6 +83,14 @@ var implementedPaths = []string{
 	"GET /v1/orgs/{org_slug}/volumes",
 }
 
+// controlPaths are mudflaps' own routes under /_mudflaps/: not part of the
+// Machines API, they inject conditions a client must handle.
+var controlPaths = []string{
+	"GET /_mudflaps/health",
+	"PUT /_mudflaps/apps/{app}/machines/{id}/host_status",
+	"PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status",
+}
+
 // unimplementedPaths is empty: every documented Machines endpoint mudflaps
 // targets is now implemented. Retained so the health endpoint can keep reporting
 // a (now empty) roadmap and a future endpoint can be staged here again.
@@ -254,6 +262,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /v1/platform/regions", s.platformRegions)
 
 	mux.HandleFunc("GET /_mudflaps/health", s.health)
+	mux.HandleFunc("PUT /_mudflaps/apps/{app}/machines/{id}/host_status", s.injectMachineHostStatus)
+	mux.HandleFunc("PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.injectVolumeHostStatus)
 
 	// Endpoints on the roadmap answer honestly with 501 so a client can tell
 	// "not built yet" from "wrong URL".
@@ -419,6 +429,7 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		CreatedAt:  now,
 		UpdatedAt:  now,
 		Versions:   []flaps.MachineVersion{{InstanceID: instance, State: initialState}},
+		HostStatus: flaps.HostStatusOK,
 	}
 	if m.Name == "" {
 		m.Name = "machine-" + m.ID
@@ -943,6 +954,7 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 		"backend":       s.backendName,
 		"implemented":   implementedPaths,
 		"unimplemented": unimplementedPaths,
+		"control":       controlPaths,
 	})
 }
 
