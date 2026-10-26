@@ -183,7 +183,7 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	go func() { _ = srv.Proxy().Serve(ctx, ln); close(done) }()
 	s := &stack{harness: &harness{t: t, ts: ts}, srv: srv, proxy: "http://" + ln.Addr().String(), dataDir: cfg.DataDir}
 	t.Cleanup(func() {
-		for _, app := range []string{"web", "idle", "snap", "down"} {
+		for _, app := range []string{"web", "idle", "snap", "down", "skip", "race", "shared"} {
 			s.do(http.MethodDelete, "/v1/apps/"+app, nil, nil)
 		}
 		cancel()
@@ -563,4 +563,145 @@ func TestIntegrationDaemonDown(t *testing.T) {
 	fwd.restore()
 	waitHosts(flaps.HostStatusOK)
 	s.lifecycle("down", m.ID, "stop", flaps.StateStopped)
+}
+
+// dockerClient returns a negotiated client for the test daemon.
+func dockerClient(t *testing.T) *docker.Client {
+	t.Helper()
+	c, err := docker.NewClient(itHost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Negotiate(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// TestIntegrationUpdateSkipLaunch: an update with skip_launch leaves the
+// machine stopped with the new version and no container; the next start runs
+// the new config.
+func TestIntegrationUpdateSkipLaunch(t *testing.T) {
+	s := startStack(t, time.Hour)
+	dc := dockerClient(t)
+	m := s.app("skip", "")
+	s.lifecycle("skip", m.ID, "stop", flaps.StateStopped)
+
+	cfg := `{"image": "` + itImage + `", "env": {"PORT": "8080", "RELEASE": "2"}}`
+	code, body := s.do(http.MethodPost, "/v1/apps/skip/machines/"+m.ID,
+		map[string]any{"config": rawJSON(cfg), "skip_launch": true}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	var updated flaps.Machine
+	s.mustJSON(body, &updated)
+	got := s.waitFor("skip", m.ID, flaps.StateStopped)
+	if got.InstanceID != updated.InstanceID || countEvents(got, flaps.EventLaunch) != 1 {
+		t.Fatalf("after the update: instance %s (want %s), events %+v", got.InstanceID, updated.InstanceID, got.Events)
+	}
+	prefix := strings.TrimPrefix(itNamespace, "itest-") + "-"
+	if _, err := dc.InspectContainer(t.Context(), prefix+"skip-"+m.ID); !docker.IsNotFound(err) {
+		t.Fatalf("container after an update with skip_launch: %v, want none", err)
+	}
+	s.lifecycle("skip", m.ID, "start", flaps.StateStarted)
+	if out := s.exec("skip", m.ID, "env", "RELEASE"); out != "2\n" {
+		t.Fatalf("RELEASE after start = %q, want the new config's", out)
+	}
+}
+
+// TestIntegrationDeleteAppRaces: deleting an app answers 202 and leaves
+// nothing — no container, network or volume of the namespace, and no volume
+// Docker would have created again, without labels — both right after its
+// running machine was destroyed with force (the daemon is still removing the
+// container: before the fix, 500 with Docker's 409) and while an update of
+// the machine is under way (a stop that takes its 2s timeout).
+func TestIntegrationDeleteAppRaces(t *testing.T) {
+	s := startStack(t, time.Hour)
+	dc := dockerClient(t)
+	ctx := t.Context()
+	prefix := strings.TrimPrefix(itNamespace, "itest-") + "-"
+	for round, updating := range []bool{false, false, false, true} {
+		if code, body := s.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "race", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+			t.Fatalf("round %d: create app: %d %s", round, code, body)
+		}
+		vol := s.createVolume("race", flaps.CreateVolumeRequest{Name: "data"})
+		// SIGUSR1 does not stop the workload: a stop lasts its timeout.
+		cfg := `{"image": "` + itImage + `", "mounts": [{"volume": "` + vol.ID + `", "path": "/data"}],
+		  "stop_config": {"signal": "SIGUSR1", "timeout": "2s"}}`
+		code, body := s.do(http.MethodPost, "/v1/apps/race/machines", map[string]any{"config": rawJSON(cfg)}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("round %d: create machine: %d %s", round, code, body)
+		}
+		var m flaps.Machine
+		s.mustJSON(body, &m)
+		s.waitFor("race", m.ID, flaps.StateStarted)
+
+		if updating {
+			if code, body := s.do(http.MethodPost, "/v1/apps/race/machines/"+m.ID, map[string]any{"config": rawJSON(cfg)}, nil); code != http.StatusOK {
+				t.Fatalf("round %d: update: %d %s", round, code, body)
+			}
+			time.Sleep(300 * time.Millisecond) // the update is stopping the old container
+		} else if code, body := s.do(http.MethodDelete, "/v1/apps/race/machines/"+m.ID+"?force=true", nil, nil); code != http.StatusOK {
+			t.Fatalf("round %d: destroy: %d %s", round, code, body)
+		}
+		if code, body := s.do(http.MethodDelete, "/v1/apps/race", nil, nil); code != http.StatusAccepted {
+			t.Fatalf("round %d: delete app = %d %s, want 202", round, code, body)
+		}
+
+		time.Sleep(500 * time.Millisecond) // room for a stray operation to show
+		filter := []string{docker.LabelNamespace + "=" + itNamespace}
+		cs, _ := dc.ListContainers(ctx, filter)
+		ns, _ := dc.ListNetworks(ctx, filter)
+		vs, _ := dc.ListVolumes(ctx, filter)
+		if len(cs)+len(ns)+len(vs) != 0 {
+			t.Fatalf("round %d: left behind: containers %+v, networks %+v, volumes %+v", round, cs, ns, vs)
+		}
+		if v, err := dc.InspectVolume(ctx, prefix+"race-"+vol.ID); !docker.IsNotFound(err) {
+			_ = dc.RemoveVolume(ctx, prefix+"race-"+vol.ID, true)
+			t.Fatalf("round %d: volume %s is back (labels %v, err %v)", round, vol.ID, v.Labels, err)
+		}
+	}
+}
+
+// TestIntegrationSharedContainers: a shared container joins the app's
+// network with its alias — a machine reaches it by that name — and a gateway
+// priority below the default; it leaves the network before the network goes.
+func TestIntegrationSharedContainers(t *testing.T) {
+	dc := dockerClient(t)
+	ctx := t.Context()
+	name := "mudflaps-itest-shared-" + strings.TrimPrefix(itNamespace, "itest-proxy-")
+	cid, err := dc.CreateContainer(ctx, name, "linux/amd64", docker.ContainerSpec{
+		Image: itImage, Env: []string{"PORT=8080", "FLY_MACHINE_ID=shared"},
+		HostConfig: docker.HostConfig{RestartPolicy: docker.RestartPolicy{Name: "no"}},
+	})
+	if err != nil {
+		t.Fatalf("shared container: %v", err)
+	}
+	t.Cleanup(func() { _ = dc.RemoveContainer(context.Background(), cid, true) })
+	if err := dc.StartContainer(ctx, cid); err != nil {
+		t.Fatal(err)
+	}
+
+	s := startStackWith(t, time.Hour, func(c *docker.Config) {
+		c.SharedContainers = []docker.SharedContainer{{Name: name, Alias: "mail"}}
+	})
+	m := s.app("shared", "")
+	if out := s.exec("shared", m.ID, "get", "http://mail:8080/"); out != "hello from shared\n" {
+		t.Fatalf("GET http://mail:8080/ from the machine = %q", out)
+	}
+	network := strings.TrimPrefix(itNamespace, "itest-") + "-shared"
+	in, err := dc.InspectContainer(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep, ok := in.NetworkSettings.Networks[network]
+	if !ok || (dc.HasGwPriority() && ep.GwPriority != -1) {
+		t.Fatalf("shared container on %s: %v, gateway priority %d; want joined with -1", network, ok, ep.GwPriority)
+	}
+	if code, body := s.do(http.MethodDelete, "/v1/apps/shared", nil, nil); code != http.StatusAccepted {
+		t.Fatalf("delete app = %d %s, want 202", code, body)
+	}
+	if in, _ := dc.InspectContainer(ctx, cid); len(in.NetworkSettings.Networks) != 1 {
+		t.Fatalf("shared container after the app went: networks %v, want its own only", in.NetworkSettings.Networks)
+	}
 }

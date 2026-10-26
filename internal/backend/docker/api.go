@@ -378,10 +378,12 @@ type ContainerInspect struct {
 	} `json:"NetworkSettings"`
 }
 
-// EndpointAddress is a container's address on one network.
+// EndpointAddress is a container's address on one network, and the gateway
+// priority of its endpoint there (API 1.48+).
 type EndpointAddress struct {
 	IPAddress         string `json:"IPAddress"`
 	GlobalIPv6Address string `json:"GlobalIPv6Address"`
+	GwPriority        int    `json:"GwPriority"`
 }
 
 // InspectContainer inspects a container by ID or name.

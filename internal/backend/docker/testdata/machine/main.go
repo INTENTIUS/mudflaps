@@ -15,6 +15,7 @@
 //	machine cat PATH         print a file
 //	machine write PATH TEXT  write a file
 //	machine env NAME         print an environment variable
+//	machine get URL          print the body of an HTTP GET (exit 1 unless 200)
 package main
 
 import (
@@ -57,6 +58,18 @@ func main() {
 		}
 	case args[0] == "env" && len(args) == 2:
 		fmt.Println(os.Getenv(args[1]))
+	case args[0] == "get" && len(args) == 2:
+		client := &http.Client{Timeout: 10 * time.Second}
+		resp, err := client.Get(args[1])
+		if err != nil {
+			fail(err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			fail(fmt.Errorf("GET %s: %s", args[1], resp.Status))
+		}
+		_, _ = os.Stdout.Write(body)
 	default:
 		fail(fmt.Errorf("unknown command %q", strings.Join(args, " ")))
 	}

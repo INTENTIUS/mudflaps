@@ -314,5 +314,8 @@ They build their workload image `FROM scratch` from
 pulled), use a namespace of their own, and fail if any container, network or
 volume of it is left at the end. The backend's tests drive it directly; the
 server's run the whole stack — API, backend, proxy and `/.fly/api`, a
-snapshot restored into a new volume and read by a new machine, and a daemon
-that goes away (a TCP relay to its socket that the test cuts) and comes back.
+snapshot restored into a new volume and read by a new machine, a daemon
+that goes away (a TCP relay to its socket that the test cuts) and comes back,
+an update with `skip_launch`, an app deleted while its machine's container is
+being removed or replaced, and a shared container that a machine reaches by
+its alias.
