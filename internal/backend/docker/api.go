@@ -78,6 +78,13 @@ func (c *Client) RemoveVolume(ctx context.Context, name string, force bool) erro
 	return c.do(ctx, http.MethodDelete, "/volumes/"+url.PathEscape(name), q, nil, nil)
 }
 
+// InspectVolume inspects a volume by name.
+func (c *Client) InspectVolume(ctx context.Context, name string) (Volume, error) {
+	var out Volume
+	err := c.do(ctx, http.MethodGet, "/volumes/"+url.PathEscape(name), nil, nil, &out)
+	return out, err
+}
+
 // ListVolumes lists the volumes carrying every label given.
 func (c *Client) ListVolumes(ctx context.Context, labels []string) ([]Volume, error) {
 	var out struct {

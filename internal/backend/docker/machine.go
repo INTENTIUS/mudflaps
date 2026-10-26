@@ -89,7 +89,7 @@ func (b *Backend) settle(app, machineID string, state flaps.MachineState, eventT
 // actually in: the fallback when an operation fails part way.
 func (b *Backend) settleFromContainer(ctx context.Context, app, machineID, eventType string) {
 	state := flaps.StateStopped
-	in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+	in, err := b.inspectMachine(ctx, app, machineID)
 	switch {
 	case err != nil:
 	case in.State.Paused:
@@ -115,7 +115,7 @@ func (b *Backend) Create(app, machineID string) {
 // after skip_launch) or resumes a suspended one.
 func (b *Backend) Start(app, machineID string) {
 	b.enqueue(app, machineID, "start", func(ctx context.Context) error {
-		in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+		in, err := b.inspectMachine(ctx, app, machineID)
 		switch {
 		case IsNotFound(err):
 			return b.boot(ctx, app, machineID, flaps.EventStart)

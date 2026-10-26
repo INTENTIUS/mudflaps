@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/clock"
@@ -54,11 +55,17 @@ type Config struct {
 	// /.fly/api is off.
 	DataDir    string
 	DataVolume string
+	// PingInterval is how often the daemon is pinged, and PingFailures how
+	// many pings in a row must fail before every host is reported
+	// unreachable (DefaultPingInterval, DefaultPingFailures when zero).
+	PingInterval time.Duration
+	PingFailures int
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
 func DefaultConfig() Config {
-	return Config{Host: DefaultHost, Prefix: "mudflaps-", Namespace: "default", Platform: "linux/amd64"}
+	return Config{Host: DefaultHost, Prefix: "mudflaps-", Namespace: "default", Platform: "linux/amd64",
+		PingInterval: DefaultPingInterval, PingFailures: DefaultPingFailures}
 }
 
 // The labels mudflaps puts on the resources it creates.
@@ -102,6 +109,8 @@ type Backend struct {
 	dataRoot string
 	// api serves the machines' /.fly/api sockets (nil when off).
 	api *flyAPI
+	// health is what the backend has seen of its hosts.
+	health health
 
 	// ctx bounds the background work; Close cancels it.
 	ctx      context.Context
@@ -129,6 +138,12 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	if cfg.Platform == "" {
 		cfg.Platform = def.Platform
 	}
+	if cfg.PingInterval <= 0 {
+		cfg.PingInterval = def.PingInterval
+	}
+	if cfg.PingFailures <= 0 {
+		cfg.PingFailures = def.PingFailures
+	}
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
@@ -146,7 +161,8 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	if err != nil {
 		return nil, err
 	}
-	b := &Backend{cfg: cfg, client: client, store: st, clk: clk, log: log}
+	b := &Backend{cfg: cfg, client: client, store: st, clk: clk, log: log,
+		health: health{unknown: map[hostRef]bool{}}}
 	if err := b.resolveSelf(ctx); err != nil {
 		return nil, err
 	}
@@ -160,8 +176,9 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 		return nil, err
 	}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
-	b.watchers.Add(1)
+	b.watchers.Add(2)
 	go b.watch()
+	go b.pingLoop()
 	log.Info("docker backend ready", "host", cfg.Host, "engine", v.Version, "api", client.APIVersion(),
 		"namespace", cfg.Namespace, "prefix", cfg.Prefix, "self", b.self)
 	return b, nil

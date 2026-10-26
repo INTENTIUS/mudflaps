@@ -19,6 +19,8 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-clean` | `MUDFLAPS_DOCKER_CLEAN=1` | off | Remove the namespace's leftovers at startup instead of refusing to start. |
 | `-docker-clean-on-exit` | `MUDFLAPS_DOCKER_CLEAN_ON_EXIT=1` | off | Remove all of the namespace's resources when mudflaps stops. |
 | `-docker-self` | `MUDFLAPS_DOCKER_SELF` | detected | The container mudflaps runs in (ID or name). |
+| `-docker-ping-interval` | `MUDFLAPS_DOCKER_PING_INTERVAL` | `5s` | How often mudflaps pings the daemon (see [Host status](#host-status)). |
+| `-docker-ping-failures` | `MUDFLAPS_DOCKER_PING_FAILURES` | `3` | Failed pings in a row before every host is `unreachable`. |
 | `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
 | `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
@@ -136,6 +138,24 @@ that directory at `/.fly` in the machine:
   and owns that directory as `nonroot`, so a fresh volume mounted there is
   writable. Without the volume, `/.fly/api` is off (mudflaps says so at start).
 
+## Host status
+
+The daemon is every machine's and volume's host, and mudflaps derives
+`host_status` from it:
+
+- it pings the daemon (`/_ping`) every `MUDFLAPS_DOCKER_PING_INTERVAL`; after
+  `MUDFLAPS_DOCKER_PING_FAILURES` failures in a row every machine and volume
+  — including any created meanwhile — is `unreachable`, and `ok` again at the
+  first ping that answers;
+- when inspecting one machine's container or one volume fails with anything
+  but a 404, that machine or volume is `unknown`, until a later inspect —
+  each ping retries — succeeds. A 404 says the container or volume is gone,
+  not that the host is unhealthy.
+
+The operations that need the host then answer `503`, as with an injected
+status (see [fidelity](fidelity.md#host-status-injection)). An injected
+status always wins over the daemon's view, until `DELETE` withdraws it.
+
 ## The data directory
 
 `MUDFLAPS_DATA_DIR` holds, per namespace, what mudflaps keeps on disk: the
@@ -198,8 +218,7 @@ connect: permission denied`.
 
 - Ports in `services` are not published on the host: traffic comes in through
   the [proxy](proxy.md), HTTP only.
-- Volume snapshots copy no data; `host_status` is not derived from the daemon
-  (it stays injectable through `/_mudflaps/`).
+- Volume snapshots copy no data.
 - `private_ip` is mudflaps' address in the app's `network_cidr`, not the
   container's Docker address.
 - Real Fly runs microVMs; isolation here is a container's.

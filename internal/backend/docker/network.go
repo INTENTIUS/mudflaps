@@ -88,7 +88,7 @@ func (b *Backend) leaveNetwork(ctx context.Context, network string) {
 // network is a bridge: the address is reachable from the host, and from
 // mudflaps' own container once it has joined the network.
 func (b *Backend) MachineAddr(ctx context.Context, app, machineID string) (string, error) {
-	in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+	in, err := b.inspectMachine(ctx, app, machineID)
 	if err != nil {
 		return "", err
 	}

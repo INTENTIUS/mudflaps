@@ -50,7 +50,7 @@ func (b *Backend) checkExit(ctx context.Context, app, machineID string) error {
 	if err != nil || m.State != flaps.StateStarted {
 		return nil
 	}
-	in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+	in, err := b.inspectMachine(ctx, app, machineID)
 	if IsNotFound(err) {
 		b.settle(app, machineID, flaps.StateStopped, flaps.EventExit)
 		return nil

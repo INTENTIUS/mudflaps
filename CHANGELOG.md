@@ -97,6 +97,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bind-mounted; in a container the directory is a named volume
   (`MUDFLAPS_DATA_VOLUME`) that machines mount with a subpath (Engine API
   1.45+).
+- The docker backend derives `host_status` from the daemon: it pings it every
+  `MUDFLAPS_DOCKER_PING_INTERVAL` (5 s) and, after
+  `MUDFLAPS_DOCKER_PING_FAILURES` (3) failures in a row, reports every machine
+  and volume `unreachable`, then `ok` when it answers again; a machine or
+  volume whose inspect fails with anything but a 404 is `unknown` until an
+  inspect succeeds. An injected status still wins.
 
 ### Changed
 

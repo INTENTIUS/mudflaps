@@ -108,6 +108,16 @@ func (c *Client) Negotiate(ctx context.Context) (Version, error) {
 	return v, nil
 }
 
+// Ping checks that the daemon answers.
+func (c *Client) Ping(ctx context.Context) error {
+	resp, err := c.send(ctx, http.MethodGet, "/_ping", nil, nil, "")
+	if err != nil {
+		return err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	return resp.Body.Close()
+}
+
 // APIVersion returns the negotiated API version ("" before Negotiate).
 func (c *Client) APIVersion() string { return c.version }
 

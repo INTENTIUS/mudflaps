@@ -35,6 +35,10 @@ type fakeDaemon struct {
 	subscribers   []chan Event
 	calls         []string
 	seq           int
+	// pingStatus, when set, is what /_ping answers; inspectStatus, by
+	// container or volume name, what an inspect of it answers.
+	pingStatus    int
+	inspectStatus map[string]int
 }
 
 type fakeContainer struct {
@@ -84,6 +88,7 @@ func newFakeDaemon(t *testing.T) *fakeDaemon {
 		networks:      map[string]*fakeNetwork{},
 		volumes:       map[string]*fakeVolume{},
 		execs:         map[string]*fakeExec{},
+		inspectStatus: map[string]int{},
 	}
 	fd.ts = httptest.NewServer(http.HandlerFunc(fd.serve))
 	t.Cleanup(func() {
@@ -113,6 +118,25 @@ func (fd *fakeDaemon) client() *Client {
 func (fd *fakeDaemon) nextID(prefix string) string {
 	fd.seq++
 	return fmt.Sprintf("%s%063d", prefix, fd.seq)
+}
+
+// failPing makes /_ping answer status (0: answer again).
+func (fd *fakeDaemon) failPing(status int) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	fd.pingStatus = status
+}
+
+// failInspect makes inspecting the container or volume name answer status
+// (0: answer again).
+func (fd *fakeDaemon) failInspect(name string, status int) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	if status == 0 {
+		delete(fd.inspectStatus, name)
+	} else {
+		fd.inspectStatus[name] = status
+	}
 }
 
 // callLog returns the "METHOD /path" of every request, without the version.
@@ -230,6 +254,8 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 	seg := strings.Split(strings.Trim(path, "/"), "/")
 
 	switch {
+	case path == "/_ping" && fd.pingStatus != 0:
+		fakeError(w, fd.pingStatus, "fake daemon: down")
 	case path == "/_ping":
 		w.Header().Set("API-Version", fd.apiVersion)
 		_, _ = io.WriteString(w, "OK")
@@ -313,6 +339,16 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		writeJSONFake(w, 200, map[string]any{"Volumes": out})
+	case r.Method == http.MethodGet && len(seg) == 2 && seg[0] == "volumes":
+		v, ok := fd.volumes[seg[1]]
+		switch {
+		case fd.inspectStatus[seg[1]] != 0:
+			fakeError(w, fd.inspectStatus[seg[1]], "fake daemon: inspect failed")
+		case !ok:
+			fakeError(w, 404, "get "+seg[1]+": no such volume")
+		default:
+			writeJSONFake(w, 200, Volume{Name: v.Name, Labels: v.Labels})
+		}
 	case r.Method == http.MethodDelete && len(seg) == 2 && seg[0] == "volumes":
 		v, ok := fd.volumes[seg[1]]
 		if !ok {
@@ -422,6 +458,8 @@ func (fd *fakeDaemon) serveContainer(w http.ResponseWriter, r *http.Request, c *
 		op = rest[0]
 	}
 	switch {
+	case r.Method == http.MethodGet && op == "json" && fd.inspectStatus[c.Name] != 0:
+		fakeError(w, fd.inspectStatus[c.Name], "fake daemon: inspect failed")
 	case r.Method == http.MethodGet && op == "json":
 		var out ContainerInspect
 		out.ID, out.Name, out.State = c.ID, "/"+c.Name, c.State

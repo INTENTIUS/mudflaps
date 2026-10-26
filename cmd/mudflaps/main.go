@@ -56,6 +56,10 @@ func run() error {
 		"docker backend: remove all of the namespace's resources when mudflaps stops")
 	dockerSelf := flag.String("docker-self", os.Getenv("MUDFLAPS_DOCKER_SELF"),
 		"docker backend: the container mudflaps runs in (ID or name); detected when empty")
+	dockerPingInterval := flag.Duration("docker-ping-interval", envDuration("MUDFLAPS_DOCKER_PING_INTERVAL", dockerDefaults.PingInterval),
+		"docker backend: how often the daemon is pinged")
+	dockerPingFailures := flag.Int("docker-ping-failures", envInt("MUDFLAPS_DOCKER_PING_FAILURES", dockerDefaults.PingFailures),
+		"docker backend: failed pings in a row before every host is reported unreachable")
 	dataDir := flag.String("data-dir", os.Getenv("MUDFLAPS_DATA_DIR"),
 		"docker backend: directory for mudflaps' files — /.fly/api sockets, snapshots (in a container: where MUDFLAPS_DATA_VOLUME is mounted)")
 	dataVolume := flag.String("data-volume", os.Getenv("MUDFLAPS_DATA_VOLUME"),
@@ -88,10 +92,12 @@ func run() error {
 			Platform:  *dockerPlatform,
 			Clean:     *dockerClean,
 
-			CleanOnExit: *dockerCleanOnExit,
-			Self:        *dockerSelf,
-			DataDir:     *dataDir,
-			DataVolume:  *dataVolume,
+			CleanOnExit:  *dockerCleanOnExit,
+			Self:         *dockerSelf,
+			DataDir:      *dataDir,
+			DataVolume:   *dataVolume,
+			PingInterval: *dockerPingInterval,
+			PingFailures: *dockerPingFailures,
 		},
 		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle},
 	})
@@ -181,6 +187,15 @@ func envBool(key string) bool {
 func envDuration(key string, fallback time.Duration) time.Duration {
 	if d, err := time.ParseDuration(os.Getenv(key)); err == nil && d > 0 {
 		return d
+	}
+	return fallback
+}
+
+// envInt returns the positive integer in the environment variable key; unset
+// or unparsable is fallback.
+func envInt(key string, fallback int) int {
+	if n, err := strconv.Atoi(os.Getenv(key)); err == nil && n > 0 {
+		return n
 	}
 	return fallback
 }
