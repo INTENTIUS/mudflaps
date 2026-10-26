@@ -166,3 +166,40 @@ func TestParseSharedContainers(t *testing.T) {
 		}
 	}
 }
+
+// TestJoinGatewayPriority: on API 1.48 and later, mudflaps' own container and
+// the shared ones join app networks with a negative gateway priority, so their
+// default gateway (and published ports) stay on their own network; before
+// 1.48 the field is not sent.
+func TestJoinGatewayPriority(t *testing.T) {
+	for _, tc := range []struct {
+		daemon string
+		want   int
+	}{{"1.56", joinPriority}, {"1.48", joinPriority}, {"1.47", 0}} {
+		t.Run(tc.daemon, func(t *testing.T) {
+			fd := newFakeDaemon(t)
+			fd.apiVersion = tc.daemon
+			fd.images["app:1"] = true
+			cl := fd.client()
+			ctx := t.Context()
+			selfID, _ := cl.CreateContainer(ctx, "mudflaps-self", "", ContainerSpec{Image: "app:1"})
+			mailID, _ := cl.CreateContainer(ctx, "mailpit", "", ContainerSpec{Image: "app:1"})
+			cfg := testConfig(fd)
+			cfg.Self = "mudflaps-self"
+			cfg.SharedContainers = []SharedContainer{{Name: "mailpit", Alias: "smtp"}}
+			b, err := Open(ctx, cfg, store.New(), nil, nil)
+			if err != nil {
+				t.Fatalf("Open: %v", err)
+			}
+			defer func() { _ = b.Close() }()
+			if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+				t.Fatalf("CreateApp: %v", err)
+			}
+			for _, id := range []string{selfID, mailID} {
+				if ep, ok := fd.endpoint("mf-demo", id); !ok || ep.GwPriority != tc.want {
+					t.Fatalf("endpoint of %s: joined %v, gateway priority %d; want %d", id, ok, ep.GwPriority, tc.want)
+				}
+			}
+		})
+	}
+}

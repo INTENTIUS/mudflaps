@@ -26,7 +26,7 @@ it needs no Docker SDK and no `docker` CLI.
 | `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
 | `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
-mudflaps negotiates the Engine API version (it speaks 1.41 to 1.47) and exits
+mudflaps negotiates the Engine API version (it speaks 1.41 to 1.48) and exits
 at once when the daemon does not answer.
 
 ## Isolation
@@ -240,6 +240,9 @@ services:
   mudflaps:
     image: mudflaps:local
     ports: ["4280:4280", "8080:8080"]
+    networks:
+      default:
+        gw_priority: 1 # keep the default gateway, and the ports, here
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - data:/var/lib/mudflaps
@@ -258,6 +261,22 @@ volumes:
 
 mudflaps finds its own container, joins the apps' networks, and the proxy
 answers on port 8080 (`curl http://<app>.localhost:8080/`).
+
+### The default gateway
+
+A container on several networks takes its default gateway from the one with
+the highest `gw_priority` (`0` unless set) and, among equals, from the one
+whose name sorts first — and Docker moves the ports it publishes to that
+network. So when mudflaps joins the network of a new app whose name sorts
+before the Compose project's (`mudflaps-demo` before `myproject_default`,
+say), its published ports would move there at once: the request creating the
+app drops, and for a second or two the port refuses connections. The same
+holds for a [shared container](#shared-containers) with published ports.
+
+mudflaps avoids it on Engine API 1.48 and later (Docker 28+): it joins app
+networks, for itself and for the shared containers, with priority `-1`, below
+everything else. Giving the project's network `gw_priority: 1`, as in the
+example above, guards against it too, independently of mudflaps.
 
 Without the group, mudflaps exits with `dial unix /var/run/docker.sock:
 connect: permission denied`.

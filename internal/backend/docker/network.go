@@ -64,21 +64,41 @@ func (b *Backend) resolveSelf(ctx context.Context) error {
 	return nil
 }
 
+// joinPriority is the gateway priority of the endpoints joinNetwork adds,
+// below the default 0. Docker gives a container the default gateway of its
+// highest-priority network and, among equals, of the one whose name sorts
+// first — and moves its published ports there. Without it, a container that
+// joins an app's network sorting before its own (mudflaps', or a shared one)
+// would lose its published ports, and the requests on them, the moment the app
+// is created.
+const joinPriority = -1
+
 // joinNetwork attaches to an app's network mudflaps' own container, when it
 // runs in one, so it can reach the app's machines; and the shared containers,
-// with their aliases, so the machines can reach them.
+// with their aliases, so the machines can reach them. Where the API allows
+// (1.48+), their endpoints there have a negative gateway priority, so their
+// default gateway stays where it was.
 func (b *Backend) joinNetwork(ctx context.Context, network string) error {
+	endpoint := func(alias string) *EndpointSettings {
+		var ep EndpointSettings
+		if alias != "" {
+			ep.Aliases = []string{alias}
+		}
+		if b.client.HasGwPriority() {
+			ep.GwPriority = joinPriority
+		}
+		if ep.Aliases == nil && ep.GwPriority == 0 {
+			return nil
+		}
+		return &ep
+	}
 	if b.self != "" {
-		if err := b.client.ConnectNetwork(ctx, network, b.self, nil); err != nil {
+		if err := b.client.ConnectNetwork(ctx, network, b.self, endpoint("")); err != nil {
 			return err
 		}
 	}
 	for _, sc := range b.cfg.SharedContainers {
-		var ep *EndpointSettings
-		if sc.Alias != "" {
-			ep = &EndpointSettings{Aliases: []string{sc.Alias}}
-		}
-		if err := b.client.ConnectNetwork(ctx, network, sc.Name, ep); err != nil {
+		if err := b.client.ConnectNetwork(ctx, network, sc.Name, endpoint(sc.Alias)); err != nil {
 			return fmt.Errorf("shared container %s: %w", sc.Name, err)
 		}
 	}

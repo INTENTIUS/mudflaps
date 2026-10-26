@@ -22,18 +22,22 @@ import (
 const DefaultHost = "unix:///var/run/docker.sock"
 
 // The Engine API versions this client speaks. 1.41 brings the platform
-// parameter on container create, 1.42 the signal parameter on stop; the client
-// negotiates the highest version both it and the daemon support.
+// parameter on container create, 1.42 the signal parameter on stop, 1.45
+// volume subpaths, 1.48 the gateway priority of a network endpoint; the
+// client negotiates the highest version both it and the daemon support.
 const (
 	MinAPIVersion = "1.41"
-	MaxAPIVersion = "1.47"
+	MaxAPIVersion = "1.48"
 )
+
+// gwPriorityAPIVersion is the first API version with GwPriority.
+const gwPriorityAPIVersion = "1.48"
 
 // Client talks to a Docker Engine over its HTTP API.
 type Client struct {
 	http    *http.Client
 	base    string // scheme://host, without the version
-	version string // negotiated API version, e.g. "1.47"
+	version string // negotiated API version, e.g. "1.48"
 }
 
 // NewClient returns a client for host: "unix:///path/to/docker.sock",
@@ -120,6 +124,12 @@ func (c *Client) Ping(ctx context.Context) error {
 
 // APIVersion returns the negotiated API version ("" before Negotiate).
 func (c *Client) APIVersion() string { return c.version }
+
+// HasGwPriority reports whether the negotiated API version knows the gateway
+// priority of a network endpoint.
+func (c *Client) HasGwPriority() bool {
+	return c.version != "" && compareVersions(c.version, gwPriorityAPIVersion) >= 0
+}
 
 // compareVersions compares two "major.minor" API versions.
 func compareVersions(a, b string) int {

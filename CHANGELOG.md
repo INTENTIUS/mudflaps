@@ -214,6 +214,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   operations are dropped, and a container is created only after checking that
   its volumes still exist (a machine whose volume is gone settles in
   `failed`).
+- Docker backend, mudflaps in a container: joining the network of a new app
+  whose name sorted before mudflaps' own network moved mudflaps' default
+  gateway, and its published ports, to the app's network (Docker 28+), so the
+  request creating the app dropped. mudflaps now negotiates up to Engine API
+  1.48 and, from that version on, joins app networks — for itself and the
+  shared containers — with gateway priority `-1`. The Compose example in the
+  docs also gives the project's network `gw_priority: 1`.
 
 ## [0.5.0] - 2026-07-16
 

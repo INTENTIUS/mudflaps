@@ -274,9 +274,13 @@ type NetworkingConfig struct {
 	EndpointsConfig map[string]EndpointSettings `json:"EndpointsConfig"`
 }
 
-// EndpointSettings configures one network attachment.
+// EndpointSettings configures one network attachment. Of a container's
+// endpoints, the one with the highest GwPriority (API 1.48+; default 0)
+// gives it its default gateway — ties go to the network whose name sorts
+// first.
 type EndpointSettings struct {
-	Aliases []string `json:"Aliases,omitempty"`
+	Aliases    []string `json:"Aliases,omitempty"`
+	GwPriority int      `json:"GwPriority,omitempty"`
 }
 
 // CreateContainer creates a container and returns its ID.
