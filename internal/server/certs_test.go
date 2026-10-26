@@ -3,9 +3,11 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 )
@@ -55,5 +57,101 @@ func TestAcmeCertificatePath(t *testing.T) {
 	}
 	if slices.ContainsFunc(health.Implemented, func(p string) bool { return strings.HasSuffix(p, "/certificates") && strings.HasPrefix(p, "POST ") }) {
 		t.Fatal("health still lists POST on the bare certificates collection")
+	}
+}
+
+// TestCertificateIssuance: an ACME certificate is pending until
+// Options.CertificateIssueDelay has passed since it was requested — never when
+// the delay is unset, at once when it is zero — and is then issued with Fly's
+// shape, in the detail and in the list alike. Only the clock moves it, and
+// asking again for the hostname does not restart it.
+func TestCertificateIssuance(t *testing.T) {
+	const host = "www.example.com"
+	delay := func(d time.Duration) *time.Duration { return &d }
+	for _, tc := range []struct {
+		name  string
+		delay *time.Duration
+	}{
+		{"never", nil},
+		{"at once", delay(0)},
+		{"after a delay", delay(5 * time.Second)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarnessWith(t, Options{CertificateIssueDelay: tc.delay})
+			h.createStartedMachine("demo")
+			requested := h.clk.Now()
+			issued := func() bool { return tc.delay != nil && !h.clk.Now().Before(requested.Add(*tc.delay)) }
+			check := func(what string, body []byte) {
+				t.Helper()
+				var c flaps.CertificateDetailResponse
+				h.mustJSON(body, &c)
+				if c.Hostname != host || !c.AcmeRequested {
+					t.Fatalf("%s = %s, want the ACME certificate of %s", what, body, host)
+				}
+				if !issued() {
+					if c.Status != flaps.CertificatePendingValidation || c.Configured || c.Certificates == nil || len(c.Certificates) != 0 {
+						t.Fatalf("%s at +%s = %s, want it pending", what, h.clk.Now().Sub(requested), body)
+					}
+					return
+				}
+				at := requested.Add(*tc.delay).UTC()
+				expires := at.Add(90 * 24 * time.Hour).Format(time.RFC3339Nano)
+				want := []flaps.CertificateDetail{{
+					Source:    "fly",
+					Status:    flaps.CertificateActive,
+					CreatedAt: at.Format(time.RFC3339Nano),
+					ExpiresAt: expires,
+					Issued:    []flaps.IssuedCertInfo{{Type: "ecdsa", ExpiresAt: expires, CertificateAuthority: "lets_encrypt"}},
+				}}
+				if c.Status != flaps.CertificateActive || !c.Configured || !reflect.DeepEqual(c.Certificates, want) {
+					t.Fatalf("%s at +%s = %s, want it issued at %s", what, h.clk.Now().Sub(requested), body, at)
+				}
+			}
+			checkList := func() {
+				t.Helper()
+				var list flaps.ListCertificatesResponse
+				_, body := h.do(http.MethodGet, "/v1/apps/demo/certificates", nil, nil)
+				h.mustJSON(body, &list)
+				want := flaps.CertificateSummary{Hostname: host, Status: flaps.CertificatePendingValidation, AcmeRequested: true}
+				if issued() {
+					want.Status, want.Configured, want.HasFlyCertificate = flaps.CertificateActive, true, true
+				}
+				if len(list.Certificates) != 1 || list.Certificates[0] != want {
+					t.Fatalf("list at +%s = %s, want %+v", h.clk.Now().Sub(requested), body, want)
+				}
+			}
+			create := func() []byte {
+				t.Helper()
+				code, body := h.do(http.MethodPost, "/v1/apps/demo/certificates/acme", flaps.CreateCertificateRequest{Hostname: host}, nil)
+				if code != http.StatusCreated {
+					t.Fatalf("POST .../certificates/acme = %d %s, want 201", code, body)
+				}
+				return body
+			}
+
+			check("create", create())
+			checkList()
+			for _, step := range []time.Duration{4 * time.Second, time.Second, 24 * time.Hour} {
+				h.clk.Advance(step)
+				if h.clk.Now().Sub(requested) == 4*time.Second {
+					check("repeated create", create())
+				}
+				_, body := h.do(http.MethodGet, "/v1/apps/demo/certificates/"+host, nil, nil)
+				check("get", body)
+				checkList()
+			}
+			if tc.delay != nil && !issued() {
+				t.Fatal("the certificate was never issued")
+			}
+		})
+	}
+}
+
+// TestNegativeCertificateIssueDelay: a certificate cannot be issued before it
+// is requested, so a negative delay stops mudflaps at startup.
+func TestNegativeCertificateIssueDelay(t *testing.T) {
+	d := -time.Second
+	if _, err := Open(Options{CertificateIssueDelay: &d}); err == nil || !strings.Contains(err.Error(), "certificate issue delay") {
+		t.Fatalf("Open with a negative certificate issue delay = %v, want an error", err)
 	}
 }

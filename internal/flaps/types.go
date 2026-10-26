@@ -15,6 +15,7 @@ package flaps
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // MachineState is the lifecycle state of a machine. Fly models three groups of
@@ -381,8 +382,11 @@ type CreateCertificateRequest struct {
 
 // CertificateSummary is one entry in the certificates list.
 type CertificateSummary struct {
-	Hostname string `json:"hostname"`
-	Status   string `json:"status"`
+	Hostname          string `json:"hostname"`
+	Status            string `json:"status"`
+	Configured        bool   `json:"configured"`
+	AcmeRequested     bool   `json:"acme_requested"`
+	HasFlyCertificate bool   `json:"has_fly_certificate"`
 }
 
 // ListCertificatesResponse is the GET .../certificates response.
@@ -402,7 +406,8 @@ const (
 )
 
 // CertificateDetailResponse is the GET/POST .../certificates[/{hostname}]
-// response. mudflaps models the shape, not real ACME issuance.
+// response. mudflaps models the shape, not real ACME issuance: when it issues
+// certificates, it does so after a delay, without validating DNS.
 type CertificateDetailResponse struct {
 	Hostname      string `json:"hostname"`
 	Configured    bool   `json:"configured"`
@@ -411,6 +416,10 @@ type CertificateDetailResponse struct {
 	// Certificates are the certificates the hostname has: none while its
 	// ACME certificate is pending.
 	Certificates []CertificateDetail `json:"certificates"`
+
+	// RequestedAt is when the ACME certificate was requested; its issuance is
+	// measured from it. Internal: not part of the wire contract.
+	RequestedAt time.Time `json:"-"`
 }
 
 // CertificateDetail is one certificate of a hostname: Fly's own (source

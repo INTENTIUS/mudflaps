@@ -116,6 +116,10 @@ type Options struct {
 	// Proxy turns on mudflaps' Fly Proxy when Proxy.Addr is set; it needs a
 	// backend that runs machines (docker).
 	Proxy proxy.Config
+	// CertificateIssueDelay, when set, issues every ACME certificate that long
+	// after it was requested (zero: at once), as if its DNS had validated.
+	// Unset, certificates stay pending: nothing validates DNS here.
+	CertificateIssueDelay *time.Duration
 }
 
 // Server holds the mudflaps state and serves the API.
@@ -129,7 +133,9 @@ type Server struct {
 	backendName string
 	proxy       *proxy.Proxy
 	leaseTTL    time.Duration
-	mux         *http.ServeMux
+	// certIssueDelay is Options.CertificateIssueDelay: nil never issues.
+	certIssueDelay *time.Duration
+	mux            *http.ServeMux
 }
 
 // backendNames lists the backends Open accepts, the default first.
@@ -145,6 +151,9 @@ func BackendNames() []string { return slices.Clone(backendNames) }
 // It fails if opts.Backend names no known backend.
 func Open(opts Options) (*Server, error) {
 	opts = withDefaults(opts)
+	if d := opts.CertificateIssueDelay; d != nil && *d < 0 {
+		return nil, fmt.Errorf("negative certificate issue delay %s", *d)
+	}
 	st := store.New()
 	var be backend.Backend
 	switch opts.Backend {
@@ -262,6 +271,8 @@ func newServer(opts Options, st *store.Store, be backend.Backend) *Server {
 		backend:     be,
 		backendName: opts.Backend,
 		leaseTTL:    opts.LeaseTTL,
+
+		certIssueDelay: opts.CertificateIssueDelay,
 	}
 	s.routes()
 	return s

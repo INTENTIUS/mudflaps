@@ -76,6 +76,8 @@ func run() error {
 		"Fly Proxy: app <name> answers on <name>.<domain>")
 	proxyIdle := flag.Duration("proxy-idle", envDuration("MUDFLAPS_PROXY_IDLE", proxy.DefaultIdle),
 		"Fly Proxy: autostop period; machines without traffic for this long are stopped or suspended")
+	certIssueDelay := flag.String("certificate-issue-delay", os.Getenv("MUDFLAPS_CERTIFICATE_ISSUE_DELAY"),
+		"ACME certificates are issued this long after they are requested (a duration; 0s: at once); unset, they stay pending")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -94,6 +96,14 @@ func run() error {
 	labels, err := docker.ParseLabels(*dockerLabels)
 	if err != nil {
 		return err
+	}
+	var issueDelay *time.Duration
+	if *certIssueDelay != "" {
+		d, err := time.ParseDuration(*certIssueDelay)
+		if err != nil {
+			return fmt.Errorf("certificate issue delay: %w", err)
+		}
+		issueDelay = &d
 	}
 	srv, err := server.Open(server.Options{
 		Version: version,
@@ -118,6 +128,8 @@ func run() error {
 			Labels:           labels,
 		},
 		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle},
+
+		CertificateIssueDelay: issueDelay,
 	})
 	if err != nil {
 		return err

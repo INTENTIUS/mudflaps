@@ -119,6 +119,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Docker backend: `-docker-labels` (`MUDFLAPS_DOCKER_LABELS`, `key=value,…`)
   puts labels of your own on every container, network and volume mudflaps
   creates, next to its `mudflaps.*` ones (whose keys it refuses).
+- Certificate issuance on demand: with `-certificate-issue-delay`
+  (`MUDFLAPS_CERTIFICATE_ISSUE_DELAY`, a Go duration) every ACME certificate
+  is issued that long after it was requested (`0s`: at once), worked out at
+  each read on the clock. An issued certificate is `active` and `configured`,
+  with Fly's `certificates` entry (`source: "fly"`, `created_at`,
+  `expires_at`, an `ecdsa` key from `lets_encrypt`); the list shows
+  `configured`, `acme_requested` and `has_fly_certificate`. Unset, nothing
+  changes: certificates stay pending. Asking again for a hostname's
+  certificate does not restart its issuance.
 
 ### Changed
 

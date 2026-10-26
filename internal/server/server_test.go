@@ -22,8 +22,16 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, Options{})
+}
+
+// newHarnessWith is newHarness with options of the test's own; the version
+// and the fake clock are the harness's.
+func newHarnessWith(t *testing.T, opts Options) *harness {
+	t.Helper()
 	clk := clock.NewFake(time.Time{})
-	s := New(Options{Version: "test", Clock: clk})
+	opts.Version, opts.Clock = "test", clk
+	s := New(opts)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	return &harness{t: t, ts: ts, clk: clk}

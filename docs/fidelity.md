@@ -322,14 +322,32 @@ after 30 minutes). The machine lists' filters (`state`, `region`,
 Certificates are created where Fly creates them, `POST .../certificates/acme`
 with `{hostname}`, which answers `201` with a pending ACME certificate. A
 `POST` on the bare `.../certificates` collection answers `404`, as the real
-router does. mudflaps models the certificate's shape, not issuance: it stays
-`pending_validation` (the status Fly gives a new ACME certificate) and
-unconfigured, with an empty `certificates` list, and the detail carries only
-`hostname`, `configured`, `acme_requested`, `status` and `certificates`
-(`validation`, `dns_requirements` and `dns_provider` are not modeled).
-Requesting a hostname that already has a certificate replaces it rather than
-answering `422`. Custom certificates (`.../certificates/custom`) and the
-per-hostname `acme`, `custom` and `check` routes are not implemented.
+router does. mudflaps models the certificate's shape, not ACME: nothing
+validates DNS, so by default a certificate stays `pending_validation` (the
+status Fly gives a new ACME certificate) and unconfigured, with an empty
+`certificates` list.
+
+With `-certificate-issue-delay` or `MUDFLAPS_CERTIFICATE_ISSUE_DELAY` set to a
+duration, every ACME certificate is issued that long after it was requested
+(`0s`: at once, already in the `201`), with either backend. The status is
+worked out at each read from the time of the request, on mudflaps' clock, with
+no timer. An issued certificate reads as in Fly's documented example:
+`status: "active"`, `configured: true`, and one `certificates` entry with
+`source: "fly"`, `status: "active"`, `created_at` (when it was issued),
+`expires_at` 90 days later (Let's Encrypt's lifetime) and one `issued` key,
+`ecdsa` from `lets_encrypt`. In the list, `status`, `configured`,
+`acme_requested` and `has_fly_certificate` follow it. The spec does not list
+the statuses: `pending_validation` and `active`, like the single `ecdsa` key,
+come from Fly's API documentation.
+
+The detail carries only `hostname`, `configured`, `acme_requested`, `status`
+and `certificates` (`validation`, `dns_requirements` and `dns_provider` are not
+modeled); the list summary has no `dns_provider`, `acme_*_configured`,
+`ownership_txt_configured`, `has_custom_certificate`, `created_at` or
+`updated_at`. Requesting a hostname that already has a certificate answers
+`201` with it rather than `422`, and does not restart its issuance. Custom
+certificates (`.../certificates/custom`) and the per-hostname `acme`, `custom`
+and `check` routes are not implemented.
 
 ## Fly Proxy
 

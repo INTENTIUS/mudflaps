@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
@@ -11,7 +12,40 @@ import (
 
 // Certificates model the flaps API shape, not real ACME issuance: a new
 // certificate is "pending_validation" and unconfigured, with no certificate
-// issued (DNS isn't validated here).
+// issued (DNS isn't validated here). With Options.CertificateIssueDelay set it
+// is issued once that delay has passed (see certificate).
+
+// certificateLifetime is how long an issued certificate is valid: Let's
+// Encrypt's 90 days.
+const certificateLifetime = 90 * 24 * time.Hour
+
+// certificate is a stored certificate as a client reads it now. Its status is
+// worked out at each read from when it was requested, on the clock, with no
+// timer: pending validation until s.certIssueDelay has passed (forever when it
+// is nil), then active, configured and with Fly's ACME certificate.
+func (s *Server) certificate(c flaps.CertificateDetailResponse) flaps.CertificateDetailResponse {
+	c.Configured = false
+	c.Status = flaps.CertificatePendingValidation
+	c.Certificates = []flaps.CertificateDetail{}
+	if s.certIssueDelay == nil {
+		return c
+	}
+	issued := c.RequestedAt.Add(*s.certIssueDelay)
+	if s.clk.Now().Before(issued) {
+		return c
+	}
+	expires := issued.Add(certificateLifetime).UTC().Format(time.RFC3339Nano)
+	c.Configured = true
+	c.Status = flaps.CertificateActive
+	c.Certificates = []flaps.CertificateDetail{{
+		Source:    "fly",
+		Status:    flaps.CertificateActive,
+		CreatedAt: issued.UTC().Format(time.RFC3339Nano),
+		ExpiresAt: expires,
+		Issued:    []flaps.IssuedCertInfo{{Type: "ecdsa", ExpiresAt: expires, CertificateAuthority: "lets_encrypt"}},
+	}}
+	return c
+}
 
 // listCertificates always pages, as flaps does (#71): ?limit= defaults to 25
 // and is capped at 500, ?cursor= takes the previous next_cursor, ?filter=
@@ -37,14 +71,23 @@ func (s *Server) listCertificates(w http.ResponseWriter, r *http.Request) {
 	page, next := paginate(matching, func(c flaps.CertificateDetailResponse) string { return c.Hostname }, p)
 	summaries := make([]flaps.CertificateSummary, 0, len(page))
 	for _, c := range page {
-		summaries = append(summaries, flaps.CertificateSummary{Hostname: c.Hostname, Status: c.Status})
+		c = s.certificate(c)
+		summaries = append(summaries, flaps.CertificateSummary{
+			Hostname:          c.Hostname,
+			Status:            c.Status,
+			Configured:        c.Configured,
+			AcmeRequested:     c.AcmeRequested,
+			HasFlyCertificate: len(c.Certificates) > 0,
+		})
 	}
 	writeJSON(w, http.StatusOK, flaps.ListCertificatesResponse{Certificates: summaries, NextCursor: next, TotalCount: len(matching)})
 }
 
 // createAcmeCertificate handles POST .../certificates/acme: request an ACME
-// certificate for a hostname. It answers 201 with the pending certificate, as
-// Fly does: pending validation, unconfigured, no certificate issued yet.
+// certificate for a hostname. It answers 201 with the certificate: pending, as
+// on Fly — pending validation, unconfigured, no certificate issued yet —
+// unless it is issued at once. Asking again for a hostname that has one does
+// not restart its issuance.
 func (s *Server) createAcmeCertificate(w http.ResponseWriter, r *http.Request) {
 	app := r.PathValue("app")
 	if _, err := s.store.GetApp(app); errors.Is(err, store.ErrAppNotFound) {
@@ -61,17 +104,18 @@ func (s *Server) createAcmeCertificate(w http.ResponseWriter, r *http.Request) {
 	}
 	cert := flaps.CertificateDetailResponse{
 		Hostname:      req.Hostname,
-		Configured:    false,
 		AcmeRequested: true,
-		Status:        flaps.CertificatePendingValidation,
-		Certificates:  []flaps.CertificateDetail{},
+		RequestedAt:   s.clk.Now(),
+	}
+	if prev, err := s.store.GetCertificate(app, req.Hostname); err == nil {
+		cert.RequestedAt = prev.RequestedAt
 	}
 	created, err := s.store.SetCertificate(app, cert)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusCreated, created)
+	writeJSON(w, http.StatusCreated, s.certificate(created))
 }
 
 func (s *Server) getCertificate(w http.ResponseWriter, r *http.Request) {
@@ -79,7 +123,7 @@ func (s *Server) getCertificate(w http.ResponseWriter, r *http.Request) {
 	if s.handleCertLookup(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, cert)
+	writeJSON(w, http.StatusOK, s.certificate(cert))
 }
 
 func (s *Server) deleteCertificate(w http.ResponseWriter, r *http.Request) {

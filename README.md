@@ -62,6 +62,11 @@ short timers. `docker` runs every machine as a real container on a Docker
 Engine (see the [docker backend docs](./docs/docker-backend.md)). An unknown
 name stops mudflaps at startup.
 
+ACME certificates stay pending, since nothing validates DNS here. To have them
+issued, set `-certificate-issue-delay` or `MUDFLAPS_CERTIFICATE_ISSUE_DELAY` to
+a Go duration: `0s` issues each certificate at once, `5s` five seconds after it
+was requested.
+
 ## Usage example
 
 ```sh
