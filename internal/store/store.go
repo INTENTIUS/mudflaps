@@ -30,6 +30,16 @@ var (
 	ErrIdempotencyMismatch = errors.New("idempotency key was used to create a different app")
 )
 
+// VolumeHeldError means a machine would mount a volume another machine holds.
+type VolumeHeldError struct {
+	VolumeID  string
+	MachineID string
+}
+
+func (e *VolumeHeldError) Error() string {
+	return "volume " + e.VolumeID + " is attached to machine " + e.MachineID
+}
+
 // Store holds apps and their machines.
 type Store struct {
 	mu   sync.RWMutex
@@ -227,6 +237,9 @@ func (s *Store) CreateMachine(app string, m flaps.Machine) (flaps.Machine, error
 	if !ok {
 		return flaps.Machine{}, ErrAppNotFound
 	}
+	if err := e.checkMounts(&m, nil); err != nil {
+		return flaps.Machine{}, err
+	}
 	stored := cloneMachine(&m)
 	e.machines[m.ID] = stored
 	e.syncAttachments(stored)
@@ -279,7 +292,9 @@ func (s *Store) DeleteMachine(app, id string) error {
 // UpdateMachine applies fn to the live machine under the store lock and returns
 // a copy of the result. fn sees the canonical machine and may mutate it in
 // place; if fn returns an error the mutation is still visible only if fn made
-// it before returning, so fn should treat its error as all-or-nothing.
+// it before returning, so fn should treat its error as all-or-nothing. If fn
+// makes the machine mount a volume another machine holds, the whole mutation
+// is undone and a *VolumeHeldError returned.
 func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (flaps.Machine, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -287,25 +302,55 @@ func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (
 	if err != nil {
 		return flaps.Machine{}, err
 	}
+	before := cloneMachine(m)
 	if err := fn(m); err != nil {
 		return flaps.Machine{}, err
 	}
-	s.apps[app].syncAttachments(m)
+	e := s.apps[app]
+	if err := e.checkMounts(m, mountedVolumes(before)); err != nil {
+		*m = *before
+		return flaps.Machine{}, err
+	}
+	e.syncAttachments(m)
 	return *cloneMachine(m), nil
 }
 
-// syncAttachments makes the app's volumes' attached_machine_id agree with m's
-// config.mounts: a mounted volume that is free (or already m's) is attached to
-// m, and a volume attached to m that it no longer mounts is released. A volume
-// another machine holds is left with that machine, and a mount naming no
-// volume of the app is ignored. Callers must hold s.mu.
-func (e *appEntry) syncAttachments(m *flaps.Machine) {
+// checkMounts returns a *VolumeHeldError if m mounts a volume of the app that
+// another machine holds. Volumes in already (those m mounted before the
+// change) are not checked again, so a state change never fails on a mount
+// that was accepted earlier. Callers must hold s.mu.
+func (e *appEntry) checkMounts(m *flaps.Machine, already map[string]bool) error {
+	for volID := range mountedVolumes(m) {
+		if already[volID] {
+			continue
+		}
+		v, ok := e.volumes[volID]
+		if ok && v.AttachedMachine != nil && *v.AttachedMachine != m.ID {
+			return &VolumeHeldError{VolumeID: volID, MachineID: *v.AttachedMachine}
+		}
+	}
+	return nil
+}
+
+// mountedVolumes returns the volume IDs m's config mounts.
+func mountedVolumes(m *flaps.Machine) map[string]bool {
 	mounted := map[string]bool{}
 	if m.Config != nil {
 		for _, mt := range m.Config.Mounts {
 			mounted[mt.Volume] = true
 		}
 	}
+	return mounted
+}
+
+// syncAttachments makes the app's volumes' attached_machine_id agree with m's
+// config.mounts: a mounted volume that is free (or already m's) is attached to
+// m, and a volume attached to m that it no longer mounts is released. A volume
+// another machine holds (checkMounts refuses such a new mount) is left with
+// that machine, and a mount naming no volume of the app is ignored. Callers
+// must hold s.mu.
+func (e *appEntry) syncAttachments(m *flaps.Machine) {
+	mounted := mountedVolumes(m)
 	for volID, v := range e.volumes {
 		holder := ""
 		if v.AttachedMachine != nil {

@@ -78,6 +78,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Certificates are created at `POST /v1/apps/{app}/certificates/acme`, which
   answers `201`, as on Fly; `POST /v1/apps/{app}/certificates` now answers
   `404` like the real router instead of creating one (#69).
+- Creating or updating a machine so that it mounts a volume another machine
+  holds answers `412` (`failed_precondition`) and changes nothing; it used to
+  succeed and leave the volume with its holder.
 
 ### Fixed
 

@@ -256,3 +256,56 @@ func TestVolumeSnapshots(t *testing.T) {
 		t.Fatalf("snapshot a missing volume = %d, want 404", code)
 	}
 }
+
+// TestMountingAHeldVolumeIsRefused: a machine cannot be created or updated to
+// mount a volume another machine holds; the request answers 412 and changes
+// nothing.
+func TestMountingAHeldVolumeIsRefused(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	mounting := &flaps.MachineConfig{Image: "nginx", Mounts: []flaps.MachineMount{{Volume: vol.ID, Path: "/data"}}}
+
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{Config: mounting}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("first machine: %d %s", code, body)
+	}
+	var holder flaps.Machine
+	h.mustJSON(body, &holder)
+
+	code, body = h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{Config: mounting}, nil)
+	if code != http.StatusPreconditionFailed {
+		t.Fatalf("second machine on the held volume = %d %s, want 412", code, body)
+	}
+	if e := decodeFlyGoError(t, body); e.Status != "" {
+		t.Fatalf("412 body = %s, want no status word", body)
+	}
+
+	code, body = h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx"}}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("free machine: %d %s", code, body)
+	}
+	var other flaps.Machine
+	h.mustJSON(body, &other)
+	h.clk.Advance(time.Hour)
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+other.ID, flaps.CreateMachineRequest{Config: mounting}, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("update onto the held volume = %d %s, want 412", code, body)
+	}
+	_, body = h.do(http.MethodGet, "/v1/apps/demo/machines/"+other.ID, nil, nil)
+	var after flaps.Machine
+	h.mustJSON(body, &after)
+	if after.InstanceID != other.InstanceID || len(after.Config.Mounts) != 0 {
+		t.Fatalf("refused update changed the machine: %s", body)
+	}
+	if got := h.getVolume("demo", vol.ID).AttachedMachine; got == nil || *got != holder.ID {
+		t.Fatalf("volume holder = %v, want %s", got, holder.ID)
+	}
+	var machines []flaps.Machine
+	_, body = h.do(http.MethodGet, "/v1/apps/demo/machines", nil, nil)
+	h.mustJSON(body, &machines)
+	if len(machines) != 2 {
+		t.Fatalf("machines = %d, want 2 (the refused create stored nothing)", len(machines))
+	}
+}

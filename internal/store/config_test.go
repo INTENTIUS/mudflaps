@@ -2,6 +2,7 @@ package store
 
 import (
 	"encoding/json"
+	"errors"
 	"testing"
 
 	"github.com/intentius/mudflaps/internal/flaps"
@@ -115,12 +116,39 @@ func TestVolumeAttachmentFollowsMounts(t *testing.T) {
 		t.Fatalf("after update: vol_a=%q vol_b=%q, want free and m1", holder("vol_a"), holder("vol_b"))
 	}
 
-	// A second machine mounting a held volume does not take it over.
-	if _, err := s.CreateMachine("demo", flaps.Machine{ID: "m2", Config: mounting("vol_b")}); err != nil {
-		t.Fatalf("CreateMachine m2: %v", err)
+	// A second machine cannot mount a held volume: neither at creation…
+	var held *VolumeHeldError
+	if _, err := s.CreateMachine("demo", flaps.Machine{ID: "m2", Config: mounting("vol_b")}); !errors.As(err, &held) ||
+		held.VolumeID != "vol_b" || held.MachineID != "m1" {
+		t.Fatalf("CreateMachine m2 mounting vol_b = %v, want a VolumeHeldError naming vol_b and m1", err)
+	}
+	if _, err := s.GetMachine("demo", "m2"); !errors.Is(err, ErrMachineNotFound) {
+		t.Fatalf("a refused create stored m2: %v", err)
+	}
+	// …nor by an update, which is undone whole.
+	if _, err := s.CreateMachine("demo", flaps.Machine{ID: "m3", Config: mounting()}); err != nil {
+		t.Fatalf("CreateMachine m3: %v", err)
+	}
+	if _, err := s.UpdateMachine("demo", "m3", func(m *flaps.Machine) error {
+		m.Config = mounting("vol_b")
+		m.InstanceID = "CHANGED"
+		return nil
+	}); !errors.As(err, &held) {
+		t.Fatalf("UpdateMachine m3 mounting vol_b = %v, want a VolumeHeldError", err)
+	}
+	if m3, _ := s.GetMachine("demo", "m3"); m3.InstanceID == "CHANGED" || len(m3.Config.Mounts) != 0 {
+		t.Fatalf("a refused update left changes behind: %+v", m3)
 	}
 	if holder("vol_b") != "m1" {
 		t.Fatalf("vol_b holder = %q, want m1 to keep it", holder("vol_b"))
+	}
+	// A state change of a machine that mounted the volume before is not
+	// re-checked.
+	if _, err := s.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.State = flaps.StateStopped
+		return nil
+	}); err != nil {
+		t.Fatalf("state change of the holder: %v", err)
 	}
 
 	// Removing the machine releases its volumes.

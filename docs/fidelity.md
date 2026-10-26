@@ -173,11 +173,13 @@ the whole App, which carries the `id` and is what fly-go decodes it into.
 A volume's `attached_machine_id` follows the `config.mounts` of the machines
 in its app: creating or updating a machine that mounts a free volume (by its
 `volume` id) attaches it, an update that drops the mount releases it, and the
-volume is released once the machine is destroyed and reaped. A machine that
-mounts a volume another machine holds does not take it over, and a mount that
-names no volume of the app is ignored; real Fly rejects both requests, which
-mudflaps does not model yet. Deleting an attached volume is not refused
-either.
+volume is released once the machine is destroyed and reaped. Creating or
+updating a machine so that it mounts a volume another machine holds answers
+`412` with a `failed_precondition: volume … is attached to machine …` message
+and changes nothing; the spec documents no code for this, so mudflaps uses the
+`failed_precondition` flaps gives a refused destroy. A mount that names no
+volume of the app is still ignored, where real Fly would reject it. Deleting an
+attached volume is not refused either.
 
 At creation `snapshot_retention` (days, default 5) and `auto_backup_enabled`
 (default `true`) are kept and always present on the wire, as in fly-go;

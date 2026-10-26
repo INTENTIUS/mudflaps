@@ -435,6 +435,9 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		m.Name = "machine-" + m.ID
 	}
 	created, err := s.store.CreateMachine(app, m)
+	if s.handleVolumeHeld(w, err) {
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -528,7 +531,7 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
-	if s.handleLookupError(w, err) {
+	if s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
 		return
 	}
 	s.backend.Update(app, mID)
@@ -995,6 +998,19 @@ func (s *Server) touch(app, mID string) {
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
+}
+
+// handleVolumeHeld writes a 412 failed_precondition when err says a machine
+// would mount a volume another machine holds, and reports whether it did. The
+// spec does not document this failure; the code follows flaps' own
+// failed_precondition for a destroy that is not allowed.
+func (s *Server) handleVolumeHeld(w http.ResponseWriter, err error) bool {
+	var held *store.VolumeHeldError
+	if !errors.As(err, &held) {
+		return false
+	}
+	s.writeError(w, http.StatusPreconditionFailed, "failed_precondition: "+held.Error())
+	return true
 }
 
 // handleLookupError writes a 404 for app/machine not-found errors and reports
