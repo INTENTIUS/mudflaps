@@ -41,6 +41,7 @@ rather than a misleading success.
 | GET | `/v1/apps/{app}/volumes` | List volumes. |
 | POST | `/v1/apps/{app}/volumes` | Create a volume. |
 | GET | `/v1/apps/{app}/volumes/{vol}` | Get a volume. |
+| PUT | `/v1/apps/{app}/volumes/{vol}/extend` | Grow a volume (never shrink); answers `{needs_restart, volume}`. |
 | PUT | `/v1/apps/{app}/volumes/{vol}` | Update a volume. |
 | DELETE | `/v1/apps/{app}/volumes/{vol}` | Delete a volume. |
 | GET | `/v1/apps/{app}/secrets` | List secrets (names + digests; never values). |

@@ -154,6 +154,21 @@ names no volume of the app is ignored; real Fly rejects both requests, which
 mudflaps does not model yet. Deleting an attached volume is not refused
 either.
 
+At creation `snapshot_retention` (days, default 5) and `auto_backup_enabled`
+(default `true`) are kept and always present on the wire, as in fly-go;
+`attached_alloc_id` is always `null`. Zones are `local-1`, `local-2`, …:
+`require_unique_zone` (default `true`) puts a volume in a zone no other volume
+of the app with the same name uses, `unique_zone_app_wide` in a zone no volume
+of the app uses, and `require_unique_zone: false` takes the first zone. Zones
+never run out, so the capacity errors real placement can hit are not modeled.
+Values are not range-checked.
+
+`PUT .../extend` with `{size_gb}` grows a volume and answers
+`{needs_restart, volume}`; a size that is not larger than the current one is a
+`400`. `needs_restart` is `true` when the volume is attached to a machine —
+mudflaps' choice, so a client exercises its restart path; real Fly decides it
+from the host.
+
 ## Secrets
 
 Secrets are apply-only: mudflaps keeps a digest, never the value, so no read

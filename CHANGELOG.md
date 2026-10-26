@@ -18,6 +18,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `POST /v1/apps/{app}/secrets` sets and deletes secrets in bulk
   (`{"values": {name: value}}`, `null` deletes), atomically and under a single
   new secrets version.
+- `PUT /v1/apps/{app}/volumes/{vol}/extend` grows a volume (never shrinks it,
+  `400` otherwise) and answers `{needs_restart, volume}`; `needs_restart` is
+  set when the volume is attached to a machine.
+- Volume creation honors `snapshot_retention` (default 5 days),
+  `auto_backup_enabled` (default `true`), `require_unique_zone` (default
+  `true`: same-named volumes land in different zones) and
+  `unique_zone_app_wide`.
 
 ### Changed
 
@@ -40,6 +47,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   older clients; `"suspend"` and booleans read back unchanged.
 - `POST /v1/apps/{app}/secrets/{name}` answers `201`, as in the spec (was
   `200`).
+- Volumes always carry `snapshot_retention` and `auto_backup_enabled` (even
+  when zero or `false`) and `attached_alloc_id`, as fly-go's Volume does.
 
 ### Fixed
 

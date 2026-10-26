@@ -378,18 +378,25 @@ type DeleteAppSecretResp struct {
 // Volume is a Fly volume. Field names mirror fly-go's Volume; created_at is a
 // string here (marshals to the same RFC3339 a time.Time would).
 type Volume struct {
-	ID                string  `json:"id"`
-	Name              string  `json:"name"`
-	State             string  `json:"state"`
-	SizeGb            int     `json:"size_gb"`
-	Region            string  `json:"region"`
-	Zone              string  `json:"zone"`
-	Encrypted         bool    `json:"encrypted"`
-	AttachedMachine   *string `json:"attached_machine_id"`
-	SnapshotRetention int     `json:"snapshot_retention,omitempty"`
-	AutoBackupEnabled bool    `json:"auto_backup_enabled,omitempty"`
-	CreatedAt         string  `json:"created_at"`
+	ID                 string  `json:"id"`
+	Name               string  `json:"name"`
+	State              string  `json:"state"`
+	SizeGb             int     `json:"size_gb"`
+	Region             string  `json:"region"`
+	Zone               string  `json:"zone"`
+	Encrypted          bool    `json:"encrypted"`
+	AttachedMachine    *string `json:"attached_machine_id"`
+	AttachedAllocation *string `json:"attached_alloc_id"`
+	SnapshotRetention  int     `json:"snapshot_retention"`
+	AutoBackupEnabled  bool    `json:"auto_backup_enabled"`
+	CreatedAt          string  `json:"created_at"`
 }
+
+// Volume defaults Fly applies when a create request leaves them out.
+const (
+	DefaultSnapshotRetention = 5
+	DefaultAutoBackupEnabled = true
+)
 
 // CreateVolumeRequest is the body of POST .../volumes.
 type CreateVolumeRequest struct {
@@ -397,6 +404,26 @@ type CreateVolumeRequest struct {
 	Region    string `json:"region"`
 	SizeGb    *int   `json:"size_gb"`
 	Encrypted *bool  `json:"encrypted"`
+	// SnapshotRetention is in days (default DefaultSnapshotRetention);
+	// AutoBackupEnabled turns daily snapshots on (default true).
+	SnapshotRetention *int  `json:"snapshot_retention"`
+	AutoBackupEnabled *bool `json:"auto_backup_enabled"`
+	// RequireUniqueZone (default true) places the volume in a zone no other
+	// volume of the app with the same name uses; with UniqueZoneAppWide, no
+	// other volume of the app at all.
+	RequireUniqueZone *bool `json:"require_unique_zone"`
+	UniqueZoneAppWide *bool `json:"unique_zone_app_wide"`
+}
+
+// ExtendVolumeRequest is the body of PUT .../volumes/{vol}/extend.
+type ExtendVolumeRequest struct {
+	SizeGb int `json:"size_gb"`
+}
+
+// ExtendVolumeResponse is the PUT .../volumes/{vol}/extend response.
+type ExtendVolumeResponse struct {
+	Volume       Volume `json:"volume"`
+	NeedsRestart bool   `json:"needs_restart"`
 }
 
 // UpdateVolumeRequest is the body of PUT .../volumes/{vol}.

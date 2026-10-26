@@ -420,6 +420,44 @@ func (s *Store) CreateVolume(app string, v flaps.Volume) (flaps.Volume, error) {
 	return *cloneVolume(stored), nil
 }
 
+// ZonePolicy says which of an app's volumes a new volume must not share a zone
+// with.
+type ZonePolicy int
+
+// The zone policies, after Fly's require_unique_zone / unique_zone_app_wide.
+const (
+	AnyZone           ZonePolicy = iota // no constraint: the first zone
+	UniqueZoneForName                   // no other volume with the same name
+	UniqueZoneAppWide                   // no other volume of the app
+)
+
+// CreateVolumeInZone stores a volume like CreateVolume, first placing it in the
+// lowest-numbered zone ("local-1", "local-2", …) its policy allows. Zones never
+// run out.
+func (s *Store) CreateVolumeInZone(app string, v flaps.Volume, policy ZonePolicy) (flaps.Volume, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.apps[app]
+	if !ok {
+		return flaps.Volume{}, ErrAppNotFound
+	}
+	taken := map[string]bool{}
+	for _, other := range e.volumes {
+		if policy == UniqueZoneAppWide || (policy == UniqueZoneForName && other.Name == v.Name) {
+			taken[other.Zone] = true
+		}
+	}
+	for n := 1; ; n++ {
+		if zone := fmt.Sprintf("local-%d", n); !taken[zone] {
+			v.Zone = zone
+			break
+		}
+	}
+	stored := cloneVolume(&v)
+	e.volumes[v.ID] = stored
+	return *cloneVolume(stored), nil
+}
+
 // GetVolume returns a copy of a volume.
 func (s *Store) GetVolume(app, id string) (flaps.Volume, error) {
 	s.mu.RLock()

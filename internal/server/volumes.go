@@ -2,6 +2,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -37,17 +38,33 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 	if req.SizeGb != nil {
 		size = *req.SizeGb
 	}
-	v := flaps.Volume{
-		ID:        id.Volume(),
-		Name:      req.Name,
-		State:     "created",
-		SizeGb:    size,
-		Region:    defaultString(req.Region, "local"),
-		Zone:      "local-1",
-		Encrypted: req.Encrypted == nil || *req.Encrypted, // encrypted by default, like Fly
-		CreatedAt: s.clk.Now().UTC().Format(time.RFC3339Nano),
+	retention := flaps.DefaultSnapshotRetention
+	if req.SnapshotRetention != nil {
+		retention = *req.SnapshotRetention
 	}
-	created, err := s.store.CreateVolume(app, v)
+	autoBackup := flaps.DefaultAutoBackupEnabled
+	if req.AutoBackupEnabled != nil {
+		autoBackup = *req.AutoBackupEnabled
+	}
+	v := flaps.Volume{
+		ID:                id.Volume(),
+		Name:              req.Name,
+		State:             "created",
+		SizeGb:            size,
+		Region:            defaultString(req.Region, "local"),
+		Encrypted:         req.Encrypted == nil || *req.Encrypted, // encrypted by default, like Fly
+		SnapshotRetention: retention,
+		AutoBackupEnabled: autoBackup,
+		CreatedAt:         s.clk.Now().UTC().Format(time.RFC3339Nano),
+	}
+	policy := store.UniqueZoneForName // require_unique_zone defaults to true
+	switch {
+	case req.RequireUniqueZone != nil && !*req.RequireUniqueZone:
+		policy = store.AnyZone
+	case req.UniqueZoneAppWide != nil && *req.UniqueZoneAppWide:
+		policy = store.UniqueZoneAppWide
+	}
+	created, err := s.store.CreateVolumeInZone(app, v, policy)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -88,6 +105,37 @@ func (s *Server) updateVolume(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, updated)
 }
+
+// extendVolume handles PUT .../volumes/{vol}/extend: grow a volume, never
+// shrink it. A volume attached to a machine reports needs_restart, the path a
+// client must handle when the filesystem cannot grow online.
+func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
+	app, vol := r.PathValue("app"), r.PathValue("vol")
+	var req flaps.ExtendVolumeRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	var current int
+	updated, err := s.store.UpdateVolume(app, vol, func(v *flaps.Volume) error {
+		current = v.SizeGb
+		if req.SizeGb <= v.SizeGb {
+			return errVolumeNotLarger
+		}
+		v.SizeGb = req.SizeGb
+		return nil
+	})
+	if errors.Is(err, errVolumeNotLarger) {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("size_gb must be larger than the volume's current size (%d GB)", current))
+		return
+	}
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, flaps.ExtendVolumeResponse{Volume: updated, NeedsRestart: updated.AttachedMachine != nil})
+}
+
+// errVolumeNotLarger rejects an extend that would not grow the volume.
+var errVolumeNotLarger = errors.New("volume would not grow")
 
 func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	app, vol := r.PathValue("app"), r.PathValue("vol")

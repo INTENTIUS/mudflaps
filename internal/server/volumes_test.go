@@ -88,3 +88,95 @@ func TestVolumeAttachedMachineOverHTTP(t *testing.T) {
 		t.Fatalf("attached_machine_id after destroy = %s, want null", *got)
 	}
 }
+
+func boolPtr(b bool) *bool { return &b }
+func intPtr(n int) *int    { return &n }
+
+// TestCreateVolumeOptions: snapshot_retention and auto_backup_enabled default
+// like Fly and are always on the wire; require_unique_zone (default true)
+// keeps same-named volumes in different zones.
+func TestCreateVolumeOptions(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+
+	def := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	if def.SnapshotRetention != flaps.DefaultSnapshotRetention || !def.AutoBackupEnabled {
+		t.Fatalf("defaults = retention %d, auto backup %v; want %d and true", def.SnapshotRetention, def.AutoBackupEnabled, flaps.DefaultSnapshotRetention)
+	}
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/volumes", flaps.CreateVolumeRequest{
+		Name: "logs", SnapshotRetention: intPtr(14), AutoBackupEnabled: boolPtr(false),
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("create volume: %d %s", code, body)
+	}
+	raw := decodeAny(t, body).(map[string]any)
+	if raw["snapshot_retention"] != float64(14) || raw["auto_backup_enabled"] != false {
+		t.Fatalf("volume = %s, want snapshot_retention 14 and an explicit auto_backup_enabled false", body)
+	}
+	if _, ok := raw["attached_alloc_id"]; !ok {
+		t.Fatalf("volume = %s, want attached_alloc_id on the wire", body)
+	}
+
+	// Zones: a second "data" lands elsewhere by default; opting out allows the
+	// same zone; app-wide uniqueness avoids every zone in use.
+	second := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	if second.Zone == def.Zone {
+		t.Fatalf("two data volumes share zone %s", def.Zone)
+	}
+	shared := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data", RequireUniqueZone: boolPtr(false)})
+	if shared.Zone != def.Zone {
+		t.Fatalf("require_unique_zone false placed the volume in %s, want %s", shared.Zone, def.Zone)
+	}
+	wide := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "cache", UniqueZoneAppWide: boolPtr(true)})
+	for _, v := range []flaps.Volume{def, second, shared} {
+		if wide.Zone == v.Zone {
+			t.Fatalf("unique_zone_app_wide placed the volume in %s, already used by %s", wide.Zone, v.ID)
+		}
+	}
+}
+
+func TestExtendVolume(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data", SizeGb: intPtr(3)})
+	path := "/v1/apps/demo/volumes/" + vol.ID + "/extend"
+
+	code, body := h.do(http.MethodPut, path, flaps.ExtendVolumeRequest{SizeGb: 10}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("extend = %d %s", code, body)
+	}
+	var res flaps.ExtendVolumeResponse
+	h.mustJSON(body, &res)
+	if res.Volume.SizeGb != 10 || res.NeedsRestart {
+		t.Fatalf("extend unattached volume = %+v, want 10 GB without restart", res)
+	}
+	if got := h.getVolume("demo", vol.ID).SizeGb; got != 10 {
+		t.Fatalf("size after extend = %d, want 10", got)
+	}
+
+	// Never smaller, never the same size; an empty body asks for 0 GB.
+	for _, size := range []int{5, 10, 0} {
+		if code, body := h.do(http.MethodPut, path, flaps.ExtendVolumeRequest{SizeGb: size}, nil); code != http.StatusBadRequest {
+			t.Fatalf("extend to %d = %d %s, want 400", size, code, body)
+		}
+	}
+	if code, _ := h.do(http.MethodPut, "/v1/apps/demo/volumes/vol_nope/extend", flaps.ExtendVolumeRequest{SizeGb: 20}, nil); code != http.StatusNotFound {
+		t.Fatalf("extend a missing volume = %d, want 404", code)
+	}
+
+	// An attached volume reports needs_restart.
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{
+		Image: "nginx", Mounts: []flaps.MachineMount{{Volume: vol.ID, Path: "/data"}},
+	}}, nil); code != http.StatusOK {
+		t.Fatalf("create machine: %d %s", code, body)
+	}
+	_, body = h.do(http.MethodPut, path, flaps.ExtendVolumeRequest{SizeGb: 20}, nil)
+	h.mustJSON(body, &res)
+	if res.Volume.SizeGb != 20 || !res.NeedsRestart {
+		t.Fatalf("extend attached volume = %+v, want 20 GB with needs_restart", res)
+	}
+}
