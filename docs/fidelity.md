@@ -95,7 +95,14 @@ mudflaps the condition is injected through its control routes:
 ```sh
 curl -X PUT "$BASE/_mudflaps/apps/demo/machines/$MID/host_status" -d '{"host_status":"unreachable"}'
 curl -X PUT "$BASE/_mudflaps/apps/demo/volumes/$VOL/host_status" -d '{"host_status":"unknown"}'
+curl -X DELETE "$BASE/_mudflaps/apps/demo/machines/$MID/host_status"   # withdraw
 ```
+
+A backend may also observe its hosts: the [docker backend](docker-backend.md)
+derives `host_status` from the Docker daemon, the memory backend never changes
+it. The store keeps the two sources apart, and an injected status — `ok`
+included — always wins over what the backend observes, until `DELETE`
+withdraws it and the backend's view shows again.
 
 While a machine's host is not `ok`, the machine answers its config as
 `incomplete_config` and leaves `config` out, as flaps does when it cannot read

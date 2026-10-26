@@ -91,7 +91,9 @@ var implementedPaths = []string{
 var controlPaths = []string{
 	"GET /_mudflaps/health",
 	"PUT /_mudflaps/apps/{app}/machines/{id}/host_status",
+	"DELETE /_mudflaps/apps/{app}/machines/{id}/host_status",
 	"PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status",
+	"DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status",
 }
 
 // unimplementedPaths is empty: every documented Machines endpoint mudflaps
@@ -368,7 +370,9 @@ func (s *Server) routes() {
 
 	mux.HandleFunc("GET /_mudflaps/health", s.health)
 	mux.HandleFunc("PUT /_mudflaps/apps/{app}/machines/{id}/host_status", s.injectMachineHostStatus)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/machines/{id}/host_status", s.withdrawMachineHostStatus)
 	mux.HandleFunc("PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.injectVolumeHostStatus)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.withdrawVolumeHostStatus)
 
 	// Endpoints on the roadmap answer honestly with 501 so a client can tell
 	// "not built yet" from "wrong URL".

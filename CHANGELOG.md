@@ -39,6 +39,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `PUT /_mudflaps/apps/{app}/machines/{id}/host_status` and
   `PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status`. A machine whose host
   is not `ok` answers its config as `incomplete_config`, as flaps does.
+  The store keeps what a client injects apart from what the backend observes;
+  the injected status wins until `DELETE` on the same route withdraws it.
   `/_mudflaps/health` lists these routes under `control`.
 - Machines carry `version` (the same value as `instance_id`), and an update
   with a `current_version` that is no longer the machine's answers `409`

@@ -63,7 +63,9 @@ rather than a misleading success.
 | GET | `/v1/platform/regions` | List Fly regions (a static, representative set). |
 | GET | `/_mudflaps/health` | Version, backend and coverage report (mudflaps-only). |
 | PUT | `/_mudflaps/apps/{app}/machines/{id}/host_status` | Inject a machine's host status (mudflaps-only). |
+| DELETE | `/_mudflaps/apps/{app}/machines/{id}/host_status` | Withdraw it: back to what the backend observes (mudflaps-only). |
 | PUT | `/_mudflaps/apps/{app}/volumes/{vol}/host_status` | Inject a volume's host status (mudflaps-only). |
+| DELETE | `/_mudflaps/apps/{app}/volumes/{vol}/host_status` | Withdraw it (mudflaps-only). |
 
 ## Roadmap
 

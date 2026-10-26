@@ -59,6 +59,9 @@ type Store struct {
 	networks  map[string]int
 	// lastMachineIP numbers machines' private IPs, unique across networks.
 	lastMachineIP uint32
+	// allHosts is the backend's view of every host at once (see
+	// SetAllHostsStatus); "" until it says something.
+	allHosts flaps.HostStatus
 }
 
 type appEntry struct {
@@ -74,6 +77,9 @@ type appEntry struct {
 	certs        map[string]*flaps.CertificateDetailResponse
 	// snapshots outlive their volume until they expire.
 	snapshots map[string]*storedSnapshot
+	// hosts is what each source said about the hosts of the app's machines
+	// and volumes, by machineHostKey/volumeHostKey (see host.go).
+	hosts map[string]hostStatus
 }
 
 // storedSnapshot is a snapshot with the volume it was taken from and the
@@ -126,6 +132,7 @@ func (s *Store) CreateAppIdempotent(app flaps.App, key string) (_ flaps.App, cre
 		ips:       make(map[string]*flaps.IPAssignment),
 		certs:     make(map[string]*flaps.CertificateDetailResponse),
 		snapshots: make(map[string]*storedSnapshot),
+		hosts:     make(map[string]hostStatus),
 	}
 	s.apps[app.Name] = e
 	if key != "" {
@@ -269,6 +276,7 @@ func (s *Store) CreateMachine(app string, m flaps.Machine) (flaps.Machine, error
 	if m.PrivateIP == "" {
 		m.PrivateIP = s.privateIP(e.app.NetworkCIDR)
 	}
+	m.HostStatus = s.effectiveHost(e.hosts[machineHostKey(m.ID)])
 	stored := cloneMachine(&m)
 	e.machines[m.ID] = stored
 	e.syncAttachments(stored)
@@ -314,6 +322,7 @@ func (s *Store) DeleteMachine(app, id string) error {
 		return ErrMachineNotFound
 	}
 	delete(e.machines, id)
+	delete(e.hosts, machineHostKey(id))
 	e.detachAll(id)
 	return nil
 }
@@ -323,7 +332,8 @@ func (s *Store) DeleteMachine(app, id string) error {
 // place; if fn returns an error the mutation is still visible only if fn made
 // it before returning, so fn should treat its error as all-or-nothing. If fn
 // makes the machine mount a volume another machine holds, the whole mutation
-// is undone and a *VolumeHeldError returned.
+// is undone and a *VolumeHeldError returned. host_status belongs to the store
+// (see SetMachineHostStatus): what fn writes there is dropped.
 func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (flaps.Machine, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -341,6 +351,7 @@ func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (
 		return flaps.Machine{}, err
 	}
 	e.syncAttachments(m)
+	m.HostStatus = before.HostStatus
 	return *cloneMachine(m), nil
 }
 
@@ -528,6 +539,7 @@ func (s *Store) CreateVolume(app string, v flaps.Volume) (flaps.Volume, error) {
 	if !ok {
 		return flaps.Volume{}, ErrAppNotFound
 	}
+	v.HostStatus = s.effectiveHost(e.hosts[volumeHostKey(v.ID)])
 	stored := cloneVolume(&v)
 	e.volumes[v.ID] = stored
 	return *cloneVolume(stored), nil
@@ -566,6 +578,7 @@ func (s *Store) CreateVolumeInZone(app string, v flaps.Volume, policy ZonePolicy
 			break
 		}
 	}
+	v.HostStatus = s.effectiveHost(e.hosts[volumeHostKey(v.ID)])
 	stored := cloneVolume(&v)
 	e.volumes[v.ID] = stored
 	return *cloneVolume(stored), nil
@@ -598,7 +611,8 @@ func (s *Store) ListVolumes(app string) ([]flaps.Volume, error) {
 	return out, nil
 }
 
-// UpdateVolume applies fn to a stored volume and returns a copy.
+// UpdateVolume applies fn to a stored volume and returns a copy. Like
+// UpdateMachine, it keeps the volume's host_status.
 func (s *Store) UpdateVolume(app, id string, fn func(v *flaps.Volume) error) (flaps.Volume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -606,9 +620,11 @@ func (s *Store) UpdateVolume(app, id string, fn func(v *flaps.Volume) error) (fl
 	if err != nil {
 		return flaps.Volume{}, err
 	}
+	host := v.HostStatus
 	if err := fn(v); err != nil {
 		return flaps.Volume{}, err
 	}
+	v.HostStatus = host
 	return *cloneVolume(v), nil
 }
 
@@ -626,6 +642,7 @@ func (s *Store) DeleteVolume(app, id string) (flaps.Volume, error) {
 	}
 	out := *cloneVolume(v)
 	delete(s.apps[app].volumes, id)
+	delete(s.apps[app].hosts, volumeHostKey(id))
 	return out, nil
 }
 

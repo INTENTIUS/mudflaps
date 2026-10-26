@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/store"
 )
 
 // The routes in this file live under /_mudflaps/: they are mudflaps' control
@@ -65,16 +66,25 @@ func (s *Server) decodeHostStatus(w http.ResponseWriter, r *http.Request) (flaps
 
 // injectMachineHostStatus handles PUT /_mudflaps/apps/{app}/machines/{id}/host_status:
 // set the health of the machine's host. Until it is "ok" again, the machine
-// answers its config as incomplete_config, as flaps does.
+// answers its config as incomplete_config, as flaps does. The injected status
+// wins over whatever the backend observes, until it is withdrawn.
 func (s *Server) injectMachineHostStatus(w http.ResponseWriter, r *http.Request) {
 	status, ok := s.decodeHostStatus(w, r)
 	if !ok {
 		return
 	}
-	m, err := s.store.UpdateMachine(r.PathValue("app"), r.PathValue("id"), func(m *flaps.Machine) error {
-		m.HostStatus = status
-		return nil
-	})
+	s.setMachineHostStatus(w, r, status)
+}
+
+// withdrawMachineHostStatus handles DELETE /_mudflaps/apps/{app}/machines/{id}/host_status:
+// forget the injected status, so the machine reports what the backend
+// observes again.
+func (s *Server) withdrawMachineHostStatus(w http.ResponseWriter, r *http.Request) {
+	s.setMachineHostStatus(w, r, "")
+}
+
+func (s *Server) setMachineHostStatus(w http.ResponseWriter, r *http.Request, status flaps.HostStatus) {
+	m, err := s.store.SetMachineHostStatus(r.PathValue("app"), r.PathValue("id"), store.Injected, status)
 	if s.handleLookupError(w, err) {
 		return
 	}
@@ -88,10 +98,16 @@ func (s *Server) injectVolumeHostStatus(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	v, err := s.store.UpdateVolume(r.PathValue("app"), r.PathValue("vol"), func(v *flaps.Volume) error {
-		v.HostStatus = status
-		return nil
-	})
+	s.setVolumeHostStatus(w, r, status)
+}
+
+// withdrawVolumeHostStatus handles DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status.
+func (s *Server) withdrawVolumeHostStatus(w http.ResponseWriter, r *http.Request) {
+	s.setVolumeHostStatus(w, r, "")
+}
+
+func (s *Server) setVolumeHostStatus(w http.ResponseWriter, r *http.Request, status flaps.HostStatus) {
+	v, err := s.store.SetVolumeHostStatus(r.PathValue("app"), r.PathValue("vol"), store.Injected, status)
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
