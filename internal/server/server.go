@@ -160,6 +160,9 @@ func Open(opts Options) (*Server, error) {
 		return nil, fmt.Errorf("unknown backend %q (available: %s)", opts.Backend, strings.Join(backendNames, ", "))
 	}
 	s := newServer(opts, st, be)
+	if api, ok := be.(backend.APIServer); ok {
+		api.SetAPIHandler(s.Handler())
+	}
 	if opts.Proxy.Addr != "" {
 		addr, ok := be.(backend.Addresser)
 		if !ok {

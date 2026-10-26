@@ -105,8 +105,9 @@ func TestCreateBuildsTheContainer(t *testing.T) {
 	if s.HostConfig.Memory != 512<<20 || s.HostConfig.NanoCPUs != 2e9 {
 		t.Fatalf("resources = %d bytes, %d nanocpus", s.HostConfig.Memory, s.HostConfig.NanoCPUs)
 	}
-	if len(s.HostConfig.Mounts) != 1 || s.HostConfig.Mounts[0] != (Mount{Type: "volume", Source: "mf-demo-vol_data", Target: "/data"}) {
-		t.Fatalf("mounts = %+v", s.HostConfig.Mounts)
+	if len(s.HostConfig.Mounts) != 2 || s.HostConfig.Mounts[0] != (Mount{Type: "volume", Source: "mf-demo-vol_data", Target: "/data"}) ||
+		s.HostConfig.Mounts[1].Target != "/.fly" || s.HostConfig.Mounts[1].Type != "bind" {
+		t.Fatalf("mounts = %+v, want the data volume and the /.fly directory", s.HostConfig.Mounts)
 	}
 	if s.StopSignal != "SIGTERM" || s.StopTimeout == nil || *s.StopTimeout != 10 {
 		t.Fatalf("stop signal/timeout = %q/%v", s.StopSignal, s.StopTimeout)

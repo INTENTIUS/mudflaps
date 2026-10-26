@@ -189,11 +189,19 @@ type RestartPolicy struct {
 	MaximumRetryCount int    `json:"MaximumRetryCount,omitempty"`
 }
 
-// Mount mounts a volume into a container.
+// Mount mounts a volume (Type "volume") or a host path (Type "bind") into a
+// container.
 type Mount struct {
-	Type   string `json:"Type"`
-	Source string `json:"Source"`
-	Target string `json:"Target"`
+	Type          string         `json:"Type"`
+	Source        string         `json:"Source"`
+	Target        string         `json:"Target"`
+	VolumeOptions *VolumeOptions `json:"VolumeOptions,omitempty"`
+}
+
+// VolumeOptions refines a volume mount. Subpath (API 1.45+) mounts a
+// directory inside the volume instead of its root.
+type VolumeOptions struct {
+	Subpath string `json:"Subpath,omitempty"`
 }
 
 // NetworkingConfig attaches the container to networks at creation.

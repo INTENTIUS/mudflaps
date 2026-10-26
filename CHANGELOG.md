@@ -87,6 +87,13 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   service's `autostop`, at most one machine per region that has had no traffic
   for that long, keeping `min_machines_running`. Services that say nothing
   autostart and never autostop, as on Fly.
+- `/.fly/api` for docker machines: each machine gets a Unix socket mounted at
+  `/.fly/api` that serves the Machines API restricted to its own app (other
+  apps and org-wide routes answer `403`), reachable by non-root processes. On
+  the host its directory is bind-mounted (`MUDFLAPS_FLYAPI_DIR`); in a
+  container it lives on a named volume (`MUDFLAPS_FLYAPI_VOLUME`, mounted at
+  `MUDFLAPS_FLYAPI_DIR`, `/var/lib/mudflaps/flyapi` in the image) that machines
+  mount with a subpath (Engine API 1.45+).
 
 ### Changed
 

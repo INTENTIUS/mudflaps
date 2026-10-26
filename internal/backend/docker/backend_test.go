@@ -14,6 +14,7 @@ func testConfig(fd *fakeDaemon) Config {
 	cfg.Host = fd.host()
 	cfg.Prefix = "mf-"
 	cfg.Namespace = "test"
+	cfg.FlyAPIDir = fd.t.TempDir()
 	return cfg
 }
 

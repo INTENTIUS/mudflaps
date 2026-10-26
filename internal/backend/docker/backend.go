@@ -44,6 +44,13 @@ type Config struct {
 	// app's network to reach its machines. Empty: detected from
 	// /proc/self/mountinfo, or none when mudflaps runs on the host.
 	Self string
+	// FlyAPIDir is where mudflaps creates each machine's /.fly/api socket.
+	// On the host it is bind-mounted into the machines (default: a directory
+	// under the system temp dir). In a container it must be the mount point
+	// of the named volume FlyAPIVolume, which the machines mount with a
+	// subpath; without both, /.fly/api is off.
+	FlyAPIDir    string
+	FlyAPIVolume string
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
@@ -88,6 +95,8 @@ type Backend struct {
 	log    *slog.Logger
 	// self is the ID of the container mudflaps runs in ("" on the host).
 	self string
+	// api serves the machines' /.fly/api sockets (nil when off).
+	api *flyAPI
 
 	// ctx bounds the background work; Close cancels it.
 	ctx      context.Context
@@ -137,6 +146,9 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 		return nil, err
 	}
 	if err := b.checkLeftovers(ctx); err != nil {
+		return nil, err
+	}
+	if err := b.setupFlyAPI(); err != nil {
 		return nil, err
 	}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
@@ -282,8 +294,12 @@ func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
 }
 
 // DestroyApp removes everything the app has on the daemon: its containers
-// (forcibly), its volumes and its network.
+// (forcibly), its volumes and its network; and its machines' /.fly/api
+// sockets.
 func (b *Backend) DestroyApp(ctx context.Context, app string) error {
+	if b.api != nil {
+		b.api.closeApp(app)
+	}
 	containers, err := b.client.ListContainers(ctx, b.filter(LabelApp, app))
 	if err != nil {
 		return err

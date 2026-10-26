@@ -204,6 +204,9 @@ func (b *Backend) Destroy(app, machineID string) {
 		if err != nil && !IsNotFound(err) {
 			return err
 		}
+		if b.api != nil {
+			b.api.close(app, machineID)
+		}
 		if err := b.store.DeleteMachine(app, machineID); err != nil &&
 			!errors.Is(err, store.ErrMachineNotFound) && !errors.Is(err, store.ErrAppNotFound) {
 			return err
@@ -244,6 +247,13 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 	plan, err := b.plan(app, m, secrets)
 	if err != nil {
 		return err
+	}
+	apiMount, err := b.ensureFlyAPI(ctx, app, m.ID)
+	if err != nil {
+		return err
+	}
+	if apiMount != nil {
+		plan.spec.HostConfig.Mounts = append(plan.spec.HostConfig.Mounts, *apiMount)
 	}
 	if err := b.ensureImage(ctx, plan.spec.Image); err != nil {
 		return err
@@ -368,6 +378,9 @@ func (b *Backend) Close() error {
 	b.cancel()
 	b.watchers.Wait()
 	b.jobs.wg.Wait()
+	if b.api != nil {
+		b.api.closeAll()
+	}
 	if !b.cfg.CleanOnExit {
 		return nil
 	}

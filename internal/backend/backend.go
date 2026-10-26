@@ -24,6 +24,7 @@ package backend
 
 import (
 	"context"
+	"net/http"
 
 	"github.com/intentius/mudflaps/internal/flaps"
 )
@@ -41,6 +42,14 @@ const (
 // name) where the machine's ports listen, as seen from mudflaps.
 type Addresser interface {
 	MachineAddr(ctx context.Context, app, machineID string) (string, error)
+}
+
+// APIServer is implemented by backends that expose the Machines API to the
+// machines themselves, as Fly does with the /.fly/api socket. The server
+// hands its HTTP handler over once it is built; the backend serves it,
+// restricted to each machine's own app.
+type APIServer interface {
+	SetAPIHandler(h http.Handler)
 }
 
 // Backend realizes machine lifecycle operations and the resources around them.
