@@ -180,7 +180,16 @@ runs no check: they are `passing` while the machine is `started` and `warning`
 — a check that has not run yet — in any other state; `critical` is never
 reported, and `output` is empty.
 
-Machine `events` are not reported.
+## Machine events
+
+A machine reports its recent `events`, newest first and at most 20. The
+backend records one each time an operation settles: `launch`, `start`,
+`stop`, `restart`, `suspend` or `update`, with the resulting state as
+`status`, `flyd` as `source` and a millisecond `timestamp`; a backend that runs
+real workloads also records `exit` when a machine's process ends on its own.
+The intermediate states (`starting` during a create) and the requests
+themselves (Fly's `user`-sourced events) are not recorded, and events carry no
+`request` detail.
 
 ## Apps
 
@@ -248,8 +257,12 @@ from the host.
 
 ## Secrets
 
-Secrets are apply-only: mudflaps keeps a digest, never the value, so no read
-returns one (`show_secrets` is not modeled). Every change bumps the app's
+Secrets are apply-only: reads return a digest, never the value
+(`show_secrets` is not modeled). The values themselves stay in memory, never
+on disk, so a backend that runs workloads can inject them into machines.
+`min_secrets_version` on a machine create or update must not be newer than the
+app's secrets version (`412` otherwise); `skip_secrets` runs the machine
+without them. Every change bumps the app's
 secrets version. `POST .../secrets/{name}` answers `201`. `POST .../secrets`
 takes `{"values": {name: value}}`, where a `null` value deletes that secret, and
 applies the whole batch atomically under a single new version; an invalid batch

@@ -3,8 +3,10 @@ package machine
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/store"
 )
 
 func TestMemoryExecEchoesCommandLine(t *testing.T) {
@@ -63,4 +65,45 @@ func TestMemoryResourceOpsSucceed(t *testing.T) {
 	if got := stateOf(t, s); got != flaps.StateCreating {
 		t.Fatalf("state = %q after resource ops, want it untouched (creating)", got)
 	}
+}
+
+// TestAdvancerRecordsEvents: each settled transition records an event (newest
+// first) with the operation, the resulting state and the clock's time; the
+// intermediate creating -> starting step records none.
+func TestAdvancerRecordsEvents(t *testing.T) {
+	s, clk, a := newFixture(t)
+	seed(t, s)
+	a.Create("demo", "m1")
+	clk.Advance(time.Hour)
+	if err := setState(s, flaps.StateStopping); err != nil {
+		t.Fatal(err)
+	}
+	a.Stop("demo", "m1")
+	clk.Advance(time.Hour)
+
+	m, err := s.GetMachine("demo", "m1")
+	if err != nil {
+		t.Fatalf("GetMachine: %v", err)
+	}
+	want := []struct{ typ, status string }{{flaps.EventStop, "stopped"}, {flaps.EventLaunch, "started"}}
+	if len(m.Events) != len(want) {
+		t.Fatalf("events = %+v, want %v", m.Events, want)
+	}
+	for i, w := range want {
+		ev := m.Events[i]
+		if ev.Type != w.typ || ev.Status != w.status || ev.Source != flaps.EventSourceFlyd || ev.ID == "" || ev.Timestamp == 0 {
+			t.Fatalf("event %d = %+v, want %s/%s from flyd with id and timestamp", i, ev, w.typ, w.status)
+		}
+	}
+	if m.Events[0].Timestamp < m.Events[1].Timestamp {
+		t.Fatal("events not newest first")
+	}
+}
+
+func setState(s *store.Store, state flaps.MachineState) error {
+	_, err := s.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.State = state
+		return nil
+	})
+	return err
 }

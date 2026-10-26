@@ -46,6 +46,12 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `nonce` in the create response. `checks` report the config's checks
   (`config.checks` by name, service checks as `servicecheck-NN-<type>-<port>`),
   `passing` while the machine is started and `warning` otherwise.
+- Machine `events`: each settled operation records an event (`launch`,
+  `start`, `stop`, `restart`, `suspend`, `update`; `exit` for a process that
+  ended on its own), newest first and at most 20, with the resulting state as
+  `status`.
+- `min_secrets_version` and `skip_secrets` on machine create and update; a
+  `min_secrets_version` newer than the app's secrets version answers `412`.
 
 ### Changed
 
@@ -102,6 +108,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (default and cap 1000); the machine list takes `updated_after`.
 - Destroying a machine that is already `destroying` succeeds without doing
   anything, as the spec describes (it answered `412` without `force`).
+- Secret values are now kept in memory (still never returned by the API, never
+  written to disk), so a backend that runs workloads can inject them.
 
 ### Fixed
 

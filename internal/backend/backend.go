@@ -11,6 +11,14 @@
 // The memory backend (internal/machine.Advancer) does no real work: it only
 // moves states after short delays on the injected clock. A backend that runs
 // real workloads implements the same interface.
+//
+// A backend settles a machine with store.SetMachineState, which also records
+// the machine event (flaps.MachineEvent: the operation as Type — launch,
+// start, stop, restart, suspend, update, or exit for a process that ended on
+// its own — and the resulting state as Status), so both backends report the
+// same history. The app's secret values, for a backend that injects them, come
+// from store.SecretValues; the machine's MinSecretsVersion and SkipSecrets say
+// whether it wants them.
 package backend
 
 import (

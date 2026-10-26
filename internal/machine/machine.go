@@ -15,6 +15,7 @@ import (
 
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -67,9 +68,9 @@ func NewAdvancer(s *store.Store, clk clock.Clock, delays Delays, log *slog.Logge
 // see settle).
 func (a *Advancer) Create(app, machineID string) {
 	a.clk.AfterFunc(a.delays.Create, func() {
-		a.set(app, machineID, flaps.StateStarting)
+		a.set(app, machineID, flaps.StateStarting, "")
 		a.clk.AfterFunc(a.delays.Start, func() {
-			a.settle(app, machineID)
+			a.settle(app, machineID, flaps.EventLaunch)
 		})
 	})
 }
@@ -79,14 +80,14 @@ func (a *Advancer) Create(app, machineID string) {
 // before scheduling.
 func (a *Advancer) Start(app, machineID string) {
 	a.clk.AfterFunc(a.delays.Start, func() {
-		a.settle(app, machineID)
+		a.settle(app, machineID, flaps.EventStart)
 	})
 }
 
 // Stop moves a machine stopping -> stopped.
 func (a *Advancer) Stop(app, machineID string) {
 	a.clk.AfterFunc(a.delays.Stop, func() {
-		a.set(app, machineID, flaps.StateStopped)
+		a.set(app, machineID, flaps.StateStopped, flaps.EventStop)
 	})
 }
 
@@ -94,14 +95,14 @@ func (a *Advancer) Stop(app, machineID string) {
 // image).
 func (a *Advancer) Restart(app, machineID string) {
 	a.clk.AfterFunc(a.delays.Restart, func() {
-		a.settle(app, machineID)
+		a.settle(app, machineID, flaps.EventRestart)
 	})
 }
 
 // Suspend moves a machine suspending -> suspended. Resume is a normal Start.
 func (a *Advancer) Suspend(app, machineID string) {
 	a.clk.AfterFunc(a.delays.Suspend, func() {
-		a.set(app, machineID, flaps.StateSuspended)
+		a.set(app, machineID, flaps.StateSuspended, flaps.EventSuspend)
 	})
 }
 
@@ -123,7 +124,7 @@ func (a *Advancer) Destroy(app, machineID string) {
 // new version replacing -> started.
 func (a *Advancer) Update(app, machineID string) {
 	a.clk.AfterFunc(a.delays.Update, func() {
-		a.settle(app, machineID)
+		a.settle(app, machineID, flaps.EventUpdate)
 	})
 }
 
@@ -134,7 +135,8 @@ func (a *Advancer) Update(app, machineID string) {
 // `started` observes a deploy that never comes up (issue #61). Reading the
 // config inside the same mutation keeps the decision consistent with the very
 // latest update (an update to a good image before this fires still boots).
-func (a *Advancer) settle(app, machineID string) {
+// The boot is recorded as an event of type eventType.
+func (a *Advancer) settle(app, machineID, eventType string) {
 	_, err := a.store.UpdateMachine(app, machineID, func(m *flaps.Machine) error {
 		state := flaps.StateStarted
 		if m.Config.FailsToBoot() {
@@ -144,6 +146,7 @@ func (a *Advancer) settle(app, machineID string) {
 		if n := len(m.Versions); n > 0 {
 			m.Versions[n-1].State = state
 		}
+		m.AddEvent(a.event(eventType, state))
 		return nil
 	})
 	if err != nil {
@@ -151,13 +154,17 @@ func (a *Advancer) settle(app, machineID string) {
 	}
 }
 
-// set writes a resting or terminal state onto a machine, keeping the current
-// version entry's state in step.
-func (a *Advancer) set(app, machineID string, state flaps.MachineState) {
+// set writes a state onto a machine, keeping the current version entry's
+// state in step, and records an event of type eventType unless it is empty
+// (an intermediate step such as creating -> starting records none).
+func (a *Advancer) set(app, machineID string, state flaps.MachineState, eventType string) {
 	_, err := a.store.UpdateMachine(app, machineID, func(m *flaps.Machine) error {
 		m.State = state
 		if n := len(m.Versions); n > 0 {
 			m.Versions[n-1].State = state
+		}
+		if eventType != "" {
+			m.AddEvent(a.event(eventType, state))
 		}
 		return nil
 	})
@@ -165,5 +172,16 @@ func (a *Advancer) set(app, machineID string, state flaps.MachineState) {
 		// A machine can be deleted out from under a pending transition; that is
 		// expected, not an error worth surfacing.
 		a.log.Debug("state advance skipped", "app", app, "machine", machineID, "state", state, "err", err)
+	}
+}
+
+// event builds the event a settled transition records, stamped on the clock.
+func (a *Advancer) event(eventType string, state flaps.MachineState) flaps.MachineEvent {
+	return flaps.MachineEvent{
+		ID:        id.Instance(),
+		Type:      eventType,
+		Status:    string(state),
+		Source:    flaps.EventSourceFlyd,
+		Timestamp: a.clk.Now().UnixMilli(),
 	}
 }

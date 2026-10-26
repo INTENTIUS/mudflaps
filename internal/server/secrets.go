@@ -1,8 +1,6 @@
 package server
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"net/http"
 	"time"
@@ -11,8 +9,9 @@ import (
 	"github.com/intentius/mudflaps/internal/store"
 )
 
-// Secrets are apply-only: mudflaps stores a digest of each value, never the
-// value itself, so no endpoint ever returns a secret value.
+// Secrets are apply-only: no endpoint ever returns a secret value, only a
+// digest. The store keeps the values in memory for backends that inject them
+// into machines.
 
 func (s *Server) listSecrets(w http.ResponseWriter, r *http.Request) {
 	secs, err := s.store.ListSecrets(r.PathValue("app"))
@@ -42,7 +41,7 @@ func (s *Server) setSecret(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
-	sec, version, err := s.store.SetSecret(app, name, secretDigest(req.Value), now)
+	sec, version, err := s.store.SetSecret(app, name, req.Value, now)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -67,31 +66,18 @@ func (s *Server) updateSecrets(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "values is required")
 		return
 	}
-	digests := make(map[string]*string, len(req.Values))
-	for name, value := range req.Values {
+	for name := range req.Values {
 		if name == "" {
 			s.writeError(w, http.StatusBadRequest, "secret names must not be empty")
 			return
 		}
-		if value != nil {
-			d := secretDigest(*value)
-			digests[name] = &d
-		} else {
-			digests[name] = nil
-		}
 	}
 	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
-	secs, version, err := s.store.UpdateSecrets(app, digests, now)
+	secs, version, err := s.store.UpdateSecrets(app, req.Values, now)
 	if s.handleSecretLookup(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, flaps.UpdateAppSecretsResp{Secrets: secs, Version: version})
-}
-
-// secretDigest digests a value so a change is observable without storing it.
-func secretDigest(value string) string {
-	sum := sha256.Sum256([]byte(value))
-	return hex.EncodeToString(sum[:])[:16]
 }
 
 func (s *Server) deleteSecret(w http.ResponseWriter, r *http.Request) {

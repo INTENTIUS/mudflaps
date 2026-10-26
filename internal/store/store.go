@@ -4,9 +4,12 @@
 package store
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"net/netip"
 	"slices"
 	"strings"
@@ -63,8 +66,11 @@ type appEntry struct {
 	volumes    map[string]*flaps.Volume
 	secrets    map[string]*flaps.AppSecret
 	secretsVer uint64
-	ips        map[string]*flaps.IPAssignment
-	certs      map[string]*flaps.CertificateDetailResponse
+	// secretValues holds the secrets' values for backends that run real
+	// workloads. Memory only: the API never returns them.
+	secretValues map[string]string
+	ips          map[string]*flaps.IPAssignment
+	certs        map[string]*flaps.CertificateDetailResponse
 	// snapshots outlive their volume until they expire.
 	snapshots map[string]*storedSnapshot
 }
@@ -337,6 +343,23 @@ func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (
 	return *cloneMachine(m), nil
 }
 
+// SetMachineState is how a backend settles a machine: it moves the machine to
+// state, keeps its current version's state in step, and records ev (whose
+// Status it sets to state) as the newest event. It returns ErrMachineNotFound
+// or ErrAppNotFound when the machine is gone — for a backend, a cancellation.
+func (s *Store) SetMachineState(app, id string, state flaps.MachineState, ev flaps.MachineEvent) error {
+	_, err := s.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		m.State = state
+		if n := len(m.Versions); n > 0 {
+			m.Versions[n-1].State = state
+		}
+		ev.Status = string(state)
+		m.AddEvent(ev)
+		return nil
+	})
+	return err
+}
+
 // checkMounts returns a *VolumeHeldError if m mounts a volume of the app that
 // another machine holds. Volumes in already (those m mounted before the
 // change) are not checked again, so a state change never fails on a mount
@@ -456,6 +479,11 @@ func cloneMachine(m *flaps.Machine) *flaps.Machine {
 	}
 	if m.Versions != nil {
 		c.Versions = append([]flaps.MachineVersion(nil), m.Versions...)
+	}
+	c.Events = slices.Clone(m.Events)
+	if m.MinSecretsVersion != nil {
+		v := *m.MinSecretsVersion
+		c.MinSecretsVersion = &v
 	}
 	return &c
 }
@@ -700,25 +728,71 @@ func cloneSnapshot(snap flaps.VolumeSnapshot) flaps.VolumeSnapshot {
 	return snap
 }
 
-// ---- secrets (apply-only: the store keeps a digest, never the value) ----
+// ---- secrets (apply-only: reads return a digest, never the value) ----
+//
+// The values themselves stay in memory, for backends that inject them into the
+// workloads they run (SecretValues); no API response carries them and nothing
+// writes them to disk.
 
-// SetSecret records (or replaces) a secret's digest and bumps the app's secrets
+// SetSecret records (or replaces) a secret and bumps the app's secrets
 // version. It returns the stored metadata (never a value) and the new version.
-func (s *Store) SetSecret(app, name, digest, now string) (flaps.AppSecret, uint64, error) {
+func (s *Store) SetSecret(app, name, value, now string) (flaps.AppSecret, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.apps[app]
 	if !ok {
 		return flaps.AppSecret{}, 0, ErrAppNotFound
 	}
+	sec := e.setSecret(name, value, now)
+	e.secretsVer++
+	return *cloneSecret(sec), e.secretsVer, nil
+}
+
+// setSecret stores one secret's metadata and value; callers hold s.mu and bump
+// the version.
+func (e *appEntry) setSecret(name, value, now string) *flaps.AppSecret {
 	created := now
 	if existing, ok := e.secrets[name]; ok && existing.CreatedAt != nil {
 		created = *existing.CreatedAt
 	}
-	sec := &flaps.AppSecret{Name: name, Digest: digest, CreatedAt: &created, UpdatedAt: &now}
+	updated := now
+	sec := &flaps.AppSecret{Name: name, Digest: secretDigest(value), CreatedAt: &created, UpdatedAt: &updated}
 	e.secrets[name] = sec
-	e.secretsVer++
-	return *cloneSecret(sec), e.secretsVer, nil
+	if e.secretValues == nil {
+		e.secretValues = make(map[string]string)
+	}
+	e.secretValues[name] = value
+	return sec
+}
+
+// secretDigest digests a value so a change is observable through the API
+// without returning it.
+func secretDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// SecretValues returns a copy of the app's secret values with the secrets
+// version they belong to — for a backend to inject into a machine.
+func (s *Store) SecretValues(app string) (map[string]string, uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.apps[app]
+	if !ok {
+		return nil, 0, ErrAppNotFound
+	}
+	return maps.Clone(e.secretValues), e.secretsVer, nil
+}
+
+// SecretsVersion returns the app's current secrets version.
+func (s *Store) SecretsVersion(app string) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e, ok := s.apps[app]
+	if !ok {
+		return 0, ErrAppNotFound
+	}
+	return e.secretsVer, nil
 }
 
 // GetSecret returns a secret's metadata (never a value).
@@ -753,27 +827,23 @@ func (s *Store) ListSecrets(app string) ([]flaps.AppSecret, error) {
 }
 
 // UpdateSecrets applies a batch atomically under one version bump: each name
-// maps to the digest to store, or to nil to delete that secret (deleting one
+// maps to the value to store, or to nil to delete that secret (deleting one
 // that does not exist is a no-op). It returns every secret's metadata after the
 // change, sorted by name, and the new version.
-func (s *Store) UpdateSecrets(app string, digests map[string]*string, now string) ([]flaps.AppSecret, uint64, error) {
+func (s *Store) UpdateSecrets(app string, values map[string]*string, now string) ([]flaps.AppSecret, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.apps[app]
 	if !ok {
 		return nil, 0, ErrAppNotFound
 	}
-	for name, digest := range digests {
-		if digest == nil {
+	for name, value := range values {
+		if value == nil {
 			delete(e.secrets, name)
+			delete(e.secretValues, name)
 			continue
 		}
-		created := now
-		if existing, ok := e.secrets[name]; ok && existing.CreatedAt != nil {
-			created = *existing.CreatedAt
-		}
-		updated := now
-		e.secrets[name] = &flaps.AppSecret{Name: name, Digest: *digest, CreatedAt: &created, UpdatedAt: &updated}
+		e.setSecret(name, *value, now)
 	}
 	e.secretsVer++
 	out := make([]flaps.AppSecret, 0, len(e.secrets))
@@ -796,6 +866,7 @@ func (s *Store) DeleteSecret(app, name string) (uint64, error) {
 		return 0, ErrSecretNotFound
 	}
 	delete(e.secrets, name)
+	delete(e.secretValues, name)
 	e.secretsVer++
 	return e.secretsVer, nil
 }

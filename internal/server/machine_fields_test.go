@@ -136,3 +136,57 @@ func TestMachineChecksFromConfig(t *testing.T) {
 		t.Fatalf("machine without checks = %s, want no checks member", body)
 	}
 }
+
+// TestMachineEventsOnTheWire: machine reads carry the events the backend
+// recorded, newest first.
+func TestMachineEventsOnTheWire(t *testing.T) {
+	h := newHarness(t)
+	m := h.createStartedMachine("demo")
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/stop", nil, nil); code != http.StatusOK {
+		t.Fatalf("stop: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	_, body := h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID, nil, nil)
+	var got flaps.Machine
+	h.mustJSON(body, &got)
+	if len(got.Events) != 2 || got.Events[0].Type != flaps.EventStop || got.Events[0].Status != "stopped" ||
+		got.Events[1].Type != flaps.EventLaunch || got.Events[1].Status != "started" {
+		t.Fatalf("events = %+v, want stop/stopped then launch/started", got.Events)
+	}
+}
+
+// TestMinSecretsVersion: a machine may ask for any secrets version the app has
+// reached; a newer one is refused with 412.
+func TestMinSecretsVersion(t *testing.T) {
+	h := newHarness(t)
+	m := h.createStartedMachine("demo")
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/secrets/TOKEN", flaps.SetAppSecretRequest{Value: "x"}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("set secret: %d %s", code, body)
+	}
+	var set flaps.SetAppSecretResp
+	h.mustJSON(body, &set)
+
+	ok, ahead := set.Version, set.Version+1
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx"}, MinSecretsVersion: &ok, SkipSecrets: true,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("create with the current secrets version = %d %s", code, body)
+	}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx"}, MinSecretsVersion: &ahead,
+	}, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("create with a future secrets version = %d %s, want 412", code, body)
+	}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID, flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx:2"}, MinSecretsVersion: &ahead,
+	}, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("update with a future secrets version = %d %s, want 412", code, body)
+	}
+	_, body = h.do(http.MethodGet, "/v1/apps/demo/machines", nil, nil)
+	for _, m := range decodeAny(t, body).([]any) {
+		if raw := m.(map[string]any); raw["min_secrets_version"] != nil || raw["skip_secrets"] != nil {
+			t.Fatalf("machine = %v, the secrets fields are not on the wire", raw)
+		}
+	}
+}

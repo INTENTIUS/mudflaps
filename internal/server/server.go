@@ -410,6 +410,9 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if s.rejectFutureSecrets(w, app, req.MinSecretsVersion) {
+		return
+	}
 	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
 	instance := id.Instance()
 	// A skip_launch machine is created but not booted, so it rests directly in
@@ -429,6 +432,9 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:  now,
 		Versions:   []flaps.MachineVersion{{InstanceID: instance, State: initialState}},
 		HostStatus: flaps.HostStatusOK,
+
+		MinSecretsVersion: req.MinSecretsVersion,
+		SkipSecrets:       req.SkipSecrets,
 	}
 	if m.Name == "" {
 		m.Name = "machine-" + m.ID
@@ -519,6 +525,9 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if s.rejectFutureSecrets(w, app, req.MinSecretsVersion) {
+		return
+	}
 	// Version churn is synchronous, matching flaps: minting the new version and
 	// marking the previous one replaced is part of the update response, not a
 	// later async step. Only the boot (replacing -> started) is deferred to the
@@ -538,6 +547,7 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 		if req.Name != "" {
 			m.Name = req.Name
 		}
+		m.MinSecretsVersion, m.SkipSecrets = req.MinSecretsVersion, req.SkipSecrets
 		if n := len(m.Versions); n > 0 {
 			m.Versions[n-1].State = flaps.StateReplaced
 		}
@@ -1097,6 +1107,23 @@ func (s *Server) touch(app, mID string) {
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
+}
+
+// rejectFutureSecrets writes a 412 failed_precondition, and reports true, when
+// a create or update asks for a secrets version newer than the app's: the
+// machine could never run with it. mudflaps applies secrets at once, so any
+// version the API has returned is satisfied.
+func (s *Server) rejectFutureSecrets(w http.ResponseWriter, app string, minVersion *uint64) bool {
+	if minVersion == nil {
+		return false
+	}
+	current, err := s.store.SecretsVersion(app)
+	if err != nil || *minVersion <= current {
+		return false
+	}
+	s.writeError(w, http.StatusPreconditionFailed, fmt.Sprintf(
+		"failed_precondition: min_secrets_version %d is newer than the app's secrets version %d", *minVersion, current))
+	return true
 }
 
 // handleVolumeHeld writes a 412 failed_precondition when err says a machine

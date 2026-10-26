@@ -115,6 +115,14 @@ type Machine struct {
 	// Checks reports the health checks the config defines; MarshalJSON
 	// derives them from the config and state (see checks.go).
 	Checks []CheckStatus `json:"checks,omitempty"`
+	// Events is the machine's recent history, newest first (see AddEvent).
+	Events []MachineEvent `json:"events,omitempty"`
+
+	// MinSecretsVersion and SkipSecrets come from the create or update request
+	// and tell a backend which app secrets the machine runs with. Internal: not
+	// part of the wire contract.
+	MinSecretsVersion *uint64 `json:"-"`
+	SkipSecrets       bool    `json:"-"`
 }
 
 // HostStatus is the health of the host behind a machine or volume.
@@ -251,6 +259,10 @@ type CreateMachineRequest struct {
 	// CurrentVersion, on update, rejects the update with 409 unless it is
 	// still the machine's version.
 	CurrentVersion string `json:"current_version,omitempty"`
+	// MinSecretsVersion is the lowest app secrets version the machine may run
+	// with; SkipSecrets runs it without the app's secrets.
+	MinSecretsVersion *uint64 `json:"min_secrets_version,omitempty"`
+	SkipSecrets       bool    `json:"skip_secrets,omitempty"`
 }
 
 // App is a Fly application as exposed by flaps (the spec's App schema; fly-go's
