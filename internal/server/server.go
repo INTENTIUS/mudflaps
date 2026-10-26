@@ -486,15 +486,38 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// destroyableWithoutForce are the states a machine can be destroyed from
+// without ?force=true: the spec's "stopped, suspended, failed, pending or
+// archived" (mudflaps has no pending or archived state).
+var destroyableWithoutForce = map[flaps.MachineState]bool{
+	flaps.StateStopped:   true,
+	flaps.StateSuspended: true,
+	flaps.StateFailed:    true,
+}
+
+// errNotStopped is the failed precondition of a destroy without force.
+var errNotStopped = errors.New("failed_precondition: unable to destroy machine, not currently stopped, suspended, failed, pending or archived")
+
+// deleteMachine destroys a machine. One that is not at rest (stopped,
+// suspended, failed) needs ?force=true — or ?kill=true, the parameter fly-go
+// sends — and is otherwise refused with 412, as on Fly.
 func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
 		return
 	}
+	force := queryBool(r, "force") || queryBool(r, "kill")
 	_, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if !force && !destroyableWithoutForce[m.State] {
+			return errNotStopped
+		}
 		m.State = flaps.StateDestroying
 		return nil
 	})
+	if errors.Is(err, errNotStopped) {
+		s.writeError(w, http.StatusPreconditionFailed, err.Error())
+		return
+	}
 	if s.handleLookupError(w, err) {
 		return
 	}
@@ -984,6 +1007,13 @@ func clampTimeout(raw string) time.Duration {
 	default:
 		return d
 	}
+}
+
+// queryBool reports whether the query parameter is a true boolean ("true",
+// "1", …); anything else, including absence, is false.
+func queryBool(r *http.Request, name string) bool {
+	v, err := strconv.ParseBool(r.URL.Query().Get(name))
+	return err == nil && v
 }
 
 func defaultString(v, fallback string) string {

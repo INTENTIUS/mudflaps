@@ -51,6 +51,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   when zero or `false`) and `attached_alloc_id`, as fly-go's Volume does.
 - `DELETE` of a certificate or an IP assignment answers `204` with no body, as
   in the spec (was `200 {}`).
+- `DELETE /v1/apps/{app}/machines/{id}` refuses a machine that is not stopped,
+  suspended or failed with `412` and a `failed_precondition` message, as Fly
+  does, unless the request carries `?force=true` (or `?kill=true`, which
+  fly-go sends). It used to destroy a machine in any state.
 
 ### Fixed
 

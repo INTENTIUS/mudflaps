@@ -27,8 +27,10 @@ stateDiagram-v2
     suspended --> starting: POST start (resume)
     started --> replacing: POST update
     replacing --> started: new instance_id
-    started --> destroying: DELETE
+    started --> destroying: DELETE ?force=true
     stopped --> destroying: DELETE
+    suspended --> destroying: DELETE
+    failed --> destroying: DELETE
     destroying --> [*]: reaped
 ```
 
@@ -44,6 +46,12 @@ The states the emulator actually enters fall into three groups:
 A `skip_launch` create rests directly at `created` rather than booting. A
 destroyed machine is removed, so a subsequent operation returns `404` rather
 than resurrecting it.
+
+A bare `DELETE` destroys only a machine at rest — `stopped`, `suspended` or
+`failed`, the states of the spec's list that mudflaps has (it has no `pending`
+or `archived`). Any other state, `created` and the transient states included,
+answers `412` with a `failed_precondition: …` message, as on Fly, unless the
+request carries `?force=true`; `?kill=true`, which fly-go sends, counts too.
 
 ## Deploy-failure injection
 

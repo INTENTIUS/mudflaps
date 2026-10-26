@@ -20,7 +20,7 @@ rather than a misleading success.
 | GET | `/v1/apps/{app}/machines` | List machines. |
 | GET | `/v1/apps/{app}/machines/{id}` | Get a machine. |
 | POST | `/v1/apps/{app}/machines/{id}` | Update a machine; churns `instance_id`. |
-| DELETE | `/v1/apps/{app}/machines/{id}` | Destroy a machine (reaped once settled). |
+| DELETE | `/v1/apps/{app}/machines/{id}` | Destroy a machine (reaped once settled); `412` unless stopped, suspended or failed, or `?force=true`. |
 | POST | `/v1/apps/{app}/machines/{id}/start` | Start a stopped or suspended machine. |
 | POST | `/v1/apps/{app}/machines/{id}/stop` | Stop a machine (accepts a `StopMachineInput` body). |
 | POST | `/v1/apps/{app}/machines/{id}/restart` | Restart a machine (accepts `?force_stop=`). |

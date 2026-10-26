@@ -246,7 +246,7 @@ func TestServerDrivesBackend(t *testing.T) {
 		t.Fatalf("rejected requests reached the backend: %v", after[before:])
 	}
 
-	mustStatus(http.StatusOK, http.MethodDelete, base, nil, map[string]string{LeaseNonceHeader: l.Data.Nonce})
+	mustStatus(http.StatusOK, http.MethodDelete, base+"?force=true", nil, map[string]string{LeaseNonceHeader: l.Data.Nonce})
 	mustStatus(http.StatusAccepted, http.MethodDelete, "/v1/apps/demo", nil, nil)
 
 	want := []string{

@@ -559,7 +559,7 @@ func TestDestroyReapsAndBlocksResurrection(t *testing.T) {
 	h := newHarness(t)
 	m := h.createStartedMachine("demo")
 
-	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID, nil, nil); code != http.StatusOK {
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID+"?force=true", nil, nil); code != http.StatusOK {
 		t.Fatalf("destroy = %d %s", code, body)
 	}
 	// While destroying (before reap), a mutating op is rejected, not obeyed.
@@ -638,7 +638,7 @@ func TestDestroyAndWaitDestroyed(t *testing.T) {
 	h := newHarness(t)
 	m := h.createStartedMachine("demo")
 
-	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID, nil, nil); code != http.StatusOK {
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID+"?force=true", nil, nil); code != http.StatusOK {
 		t.Fatalf("destroy = %d %s", code, body)
 	}
 	h.clk.Advance(time.Hour)
