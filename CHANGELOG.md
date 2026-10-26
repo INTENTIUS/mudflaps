@@ -79,6 +79,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Fly's request headers (`Fly-Client-IP`, `X-Forwarded-For`/`-Proto`/`-Port`/
   `-SSL`, `Fly-Forwarded-Port`, `Fly-Region`, `Via`), and closes connections
   idle for 60 s. It needs a backend that runs machines (docker).
+- Proxy autostart and autostop. A request to an app with nothing running
+  wakes one machine — a suspended one first — exactly once however many
+  requests arrive together, then waits (up to 60 s) for it to be started and
+  for its port to answer. Every `MUDFLAPS_PROXY_IDLE` (default 5 minutes, after
+  Fly's "every few minutes" stop loop) the proxy stops or suspends, per its
+  service's `autostop`, at most one machine per region that has had no traffic
+  for that long, keeping `min_machines_running`. Services that say nothing
+  autostart and never autostop, as on Fly.
 
 ### Changed
 

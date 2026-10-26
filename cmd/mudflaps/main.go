@@ -60,6 +60,8 @@ func run() error {
 		"Fly Proxy: address to listen on (host:port); off when empty")
 	proxyDomain := flag.String("proxy-domain", envOr("MUDFLAPS_PROXY_DOMAIN", proxy.DefaultDomain),
 		"Fly Proxy: app <name> answers on <name>.<domain>")
+	proxyIdle := flag.Duration("proxy-idle", envDuration("MUDFLAPS_PROXY_IDLE", proxy.DefaultIdle),
+		"Fly Proxy: autostop period; machines without traffic for this long are stopped or suspended")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -85,7 +87,7 @@ func run() error {
 			CleanOnExit: *dockerCleanOnExit,
 			Self:        *dockerSelf,
 		},
-		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain},
+		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle},
 	})
 	if err != nil {
 		return err
@@ -166,6 +168,15 @@ func run() error {
 func envBool(key string) bool {
 	v, err := strconv.ParseBool(os.Getenv(key))
 	return err == nil && v
+}
+
+// envDuration reads a duration environment variable ("90s", "5m"); unset or
+// unparsable is fallback.
+func envDuration(key string, fallback time.Duration) time.Duration {
+	if d, err := time.ParseDuration(os.Getenv(key)); err == nil && d > 0 {
+		return d
+	}
+	return fallback
 }
 
 func envOr(key, fallback string) string {

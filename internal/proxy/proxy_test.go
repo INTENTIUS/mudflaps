@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
 )
@@ -34,8 +36,18 @@ type rig struct {
 
 func newRig(t *testing.T, cfg Config) *rig {
 	t.Helper()
+	return newRigWith(t, cfg, nil, nil)
+}
+
+// newRigWith is newRig with a controller (for autostart and autostop) and a
+// clock; ctl may be built around the store the rig returns, via setStore.
+func newRigWith(t *testing.T, cfg Config, ctl Controller, clk clock.Clock) *rig {
+	t.Helper()
 	st := store.New()
-	p := New(cfg, st, loopback{}, nil)
+	if s, ok := ctl.(interface{ setStore(*store.Store) }); ok {
+		s.setStore(st)
+	}
+	p := New(cfg, st, loopback{}, ctl, clk, nil)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -58,15 +70,28 @@ func (r *rig) app(name string) {
 // machine stores a machine of app whose HTTP service is the given backend.
 func (r *rig) machine(app, id string, state flaps.MachineState, backend *httptest.Server) {
 	r.t.Helper()
+	r.machineWith(app, id, state, backend, "")
+}
+
+// machineWith is machine with extra JSON members for the HTTP service, such
+// as `"autostop": "suspend"`.
+func (r *rig) machineWith(app, id string, state flaps.MachineState, backend *httptest.Server, svcExtra string) {
+	r.t.Helper()
 	port := 1 // nothing listens there
 	if backend != nil {
 		_, p, _ := net.SplitHostPort(strings.TrimPrefix(backend.URL, "http://"))
 		port, _ = strconv.Atoi(p)
 	}
-	cfg := &flaps.MachineConfig{Image: "app", Services: []flaps.Service{{
+	svc := flaps.Service{
 		Protocol: "tcp", InternalPort: port,
 		Ports: []flaps.Port{{Port: 80, Handlers: []string{"http"}}, {Port: 443, Handlers: []string{"tls", "http"}}},
-	}}}
+	}
+	if svcExtra != "" {
+		if err := json.Unmarshal([]byte("{"+svcExtra+"}"), &svc.Extra); err != nil {
+			r.t.Fatal(err)
+		}
+	}
+	cfg := &flaps.MachineConfig{Image: "app", Services: []flaps.Service{svc}}
 	if _, err := r.st.CreateMachine(app, flaps.Machine{ID: id, State: state, Region: "fra", Config: cfg}); err != nil {
 		r.t.Fatal(err)
 	}

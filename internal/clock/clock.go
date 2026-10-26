@@ -89,6 +89,21 @@ func (f *Fake) AfterFunc(d time.Duration, fn func()) Timer {
 	return t
 }
 
+// Pending reports how many callbacks are scheduled and have neither fired nor
+// been stopped — for a test that must wait until something has been
+// scheduled before advancing.
+func (f *Fake) Pending() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, t := range f.timers {
+		if !t.fired && !t.stopped {
+			n++
+		}
+	}
+	return n
+}
+
 // Advance moves the clock forward by d, firing every due callback in deadline
 // order. Callbacks run without the internal lock held so they may schedule more
 // work on the same clock.

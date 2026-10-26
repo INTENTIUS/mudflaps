@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/intentius/mudflaps/internal/backend"
+	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
 )
@@ -36,6 +37,12 @@ type Config struct {
 	// IdleConnTimeout closes a client connection after this long without
 	// traffic in either direction (default 60s, as Fly's proxy).
 	IdleConnTimeout time.Duration
+	// Idle is the autostop period: each pass stops machines that have had no
+	// traffic for this long (default DefaultIdle).
+	Idle time.Duration
+	// WakeTimeout bounds waiting for a woken machine (default
+	// DefaultWakeTimeout).
+	WakeTimeout time.Duration
 }
 
 // DefaultDomain and DefaultIdleConnTimeout fill in a zero Config.
@@ -52,21 +59,35 @@ type Proxy struct {
 	cfg       Config
 	store     *store.Store
 	addr      backend.Addresser
+	ctl       Controller
+	clk       clock.Clock
 	log       *slog.Logger
 	transport *http.Transport
 
-	mu sync.Mutex
-	rr map[string]int // round-robin position per app
+	mu       sync.Mutex
+	rr       map[string]int       // round-robin position per app
+	wakes    map[string]*wake     // machines waking, by app/id
+	activity map[string]*activity // traffic per machine, by app/id
 }
 
 // New returns a proxy over the store's apps and machines, reaching machines
-// where addr says they listen.
-func New(cfg Config, st *store.Store, addr backend.Addresser, log *slog.Logger) *Proxy {
+// where addr says they listen. ctl starts and stops machines for autostart and
+// autostop (nil: neither); clk times autostop (nil: the real clock).
+func New(cfg Config, st *store.Store, addr backend.Addresser, ctl Controller, clk clock.Clock, log *slog.Logger) *Proxy {
 	if cfg.Domain == "" {
 		cfg.Domain = DefaultDomain
 	}
 	if cfg.IdleConnTimeout <= 0 {
 		cfg.IdleConnTimeout = DefaultIdleConnTimeout
+	}
+	if cfg.Idle <= 0 {
+		cfg.Idle = DefaultIdle
+	}
+	if cfg.WakeTimeout <= 0 {
+		cfg.WakeTimeout = DefaultWakeTimeout
+	}
+	if clk == nil {
+		clk = clock.Real()
 	}
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
@@ -75,6 +96,8 @@ func New(cfg Config, st *store.Store, addr backend.Addresser, log *slog.Logger) 
 		cfg:   cfg,
 		store: st,
 		addr:  addr,
+		ctl:   ctl,
+		clk:   clk,
 		log:   log,
 		transport: &http.Transport{
 			Proxy:              nil,
@@ -82,7 +105,9 @@ func New(cfg Config, st *store.Store, addr backend.Addresser, log *slog.Logger) 
 			IdleConnTimeout:    cfg.IdleConnTimeout,
 			DisableCompression: true,
 		},
-		rr: map[string]int{},
+		rr:       map[string]int{},
+		wakes:    map[string]*wake{},
+		activity: map[string]*activity{},
 	}
 }
 
@@ -95,7 +120,8 @@ func (p *Proxy) Domain() string { return p.cfg.Domain }
 type target struct {
 	app     string
 	machine flaps.Machine
-	port    int // the machine's internal port
+	port    int  // the machine's internal port
+	wake    bool // the machine must be started first
 }
 
 // errorResponse is a proxy failure: an HTTP status and a body that starts with
@@ -126,28 +152,37 @@ func (p *Proxy) appForHost(host string) (string, bool) {
 	return p.store.AppForHostname(host)
 }
 
-// httpPort returns the internal port of the machine's HTTP service: the first
-// service with a port that has the "http" handler, preferring one published on
-// port 80. ok is false when the machine has no HTTP service.
-func httpPort(m flaps.Machine) (int, bool) {
+// httpService returns the machine's HTTP service: the first service with a
+// port that has the "http" handler, preferring one published on port 80. ok
+// is false when the machine has none.
+func httpService(m flaps.Machine) (flaps.Service, bool) {
 	if m.Config == nil {
-		return 0, false
+		return flaps.Service{}, false
 	}
-	found := 0
-	for _, svc := range m.Config.Services {
+	var found *flaps.Service
+	for i, svc := range m.Config.Services {
 		for _, port := range svc.Ports {
-			if !slices.Contains(port.Handlers, "http") {
+			if !slices.Contains(port.Handlers, "http") || svc.InternalPort == 0 {
 				continue
 			}
 			if port.Port == 80 {
-				return svc.InternalPort, true
+				return svc, true
 			}
-			if found == 0 {
-				found = svc.InternalPort
+			if found == nil {
+				found = &m.Config.Services[i]
 			}
 		}
 	}
-	return found, found != 0
+	if found == nil {
+		return flaps.Service{}, false
+	}
+	return *found, true
+}
+
+// httpPort returns the internal port of the machine's HTTP service.
+func httpPort(m flaps.Machine) (int, bool) {
+	svc, ok := httpService(m)
+	return svc.InternalPort, ok
 }
 
 // candidates returns the app's machines that serve HTTP and that the proxy
@@ -195,11 +230,16 @@ func (p *Proxy) route(r *http.Request) (target, error) {
 		return target{}, proxyError(http.StatusServiceUnavailable, "PR04: no candidate machines found: app %s has no machine with an HTTP service", app)
 	}
 	m, ok := p.pick(app, machines)
+	wake := false
 	if !ok {
-		return target{}, proxyError(http.StatusServiceUnavailable, "PR04: no candidate machines found: no machine of app %s is started", app)
+		// Nothing runs: wake a machine, as Fly's proxy does for autostart.
+		if m, ok = pickToWake(machines); !ok {
+			return target{}, proxyError(http.StatusServiceUnavailable, "PR04: no candidate machines found: no machine of app %s is started", app)
+		}
+		wake = true
 	}
 	port, _ := httpPort(m)
-	return target{app: app, machine: m, port: port}, nil
+	return target{app: app, machine: m, port: port, wake: wake}, nil
 }
 
 // ---- forwarding ----
@@ -211,6 +251,15 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		p.fail(w, err)
 		return
 	}
+	if t.wake {
+		if err := p.wakeMachine(r.Context(), t); err != nil {
+			p.fail(w, err)
+			return
+		}
+	}
+	key := t.app + "/" + t.machine.ID
+	p.begin(key)
+	defer p.end(key)
 	host, err := p.addr.MachineAddr(r.Context(), t.app, t.machine.ID)
 	if err != nil {
 		p.fail(w, proxyError(http.StatusBadGateway, "PM05: machine connection failed: %v", err))
@@ -300,9 +349,11 @@ func (p *Proxy) fail(w http.ResponseWriter, err error) {
 
 // ---- serving ----
 
-// Serve answers on ln until ctx ends, then shuts down: idle connections close
-// at once, and connections still busy (or upgraded) are cut.
+// Serve answers on ln, and runs the autostop pass, until ctx ends; then it
+// shuts down: idle connections close at once, and connections still busy (or
+// upgraded) are cut.
 func (p *Proxy) Serve(ctx context.Context, ln net.Listener) error {
+	p.runAutostop(ctx)
 	il := &idleListener{Listener: ln, timeout: p.cfg.IdleConnTimeout, conns: map[*idleConn]struct{}{}}
 	srv := &http.Server{
 		Handler:           p,

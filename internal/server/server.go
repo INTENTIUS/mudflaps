@@ -166,9 +166,69 @@ func Open(opts Options) (*Server, error) {
 			_ = s.Close()
 			return nil, fmt.Errorf("the proxy needs a backend that runs machines (such as %s); %s has nothing to forward to", backend.Docker, opts.Backend)
 		}
-		s.proxy = proxy.New(opts.Proxy, st, addr, opts.Logger)
+		s.proxy = proxy.New(opts.Proxy, st, addr, s, opts.Clock, opts.Logger)
 	}
 	return s, nil
+}
+
+// StartMachine starts a stopped (or created, or failed) machine, or resumes a
+// suspended one, for the proxy's autostart: what POST .../start does, without
+// the lease check. A machine already started or on its way is left alone; one
+// being stopped or destroyed cannot be started.
+func (s *Server) StartMachine(app, id string) error {
+	start := false
+	_, err := s.store.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		switch m.State {
+		case flaps.StateStarted, flaps.StateCreating, flaps.StateStarting, flaps.StateRestarting,
+			flaps.StateReplacing, flaps.StateUpdating:
+			return nil
+		case flaps.StateStopped, flaps.StateSuspended, flaps.StateCreated, flaps.StateFailed:
+			m.State, start = flaps.StateStarting, true
+			return nil
+		default:
+			return fmt.Errorf("machine %s is %s and cannot be started", m.ID, m.State)
+		}
+	})
+	if err != nil || !start {
+		return err
+	}
+	s.touch(app, id)
+	s.backend.Start(app, id)
+	return nil
+}
+
+// StopMachine stops a started machine, or suspends it, for the proxy's
+// autostop: what POST .../stop or .../suspend does, without the lease check.
+// A machine that is not started is left alone.
+func (s *Server) StopMachine(app, id string, suspend bool) error {
+	transient := flaps.StateStopping
+	if suspend {
+		transient = flaps.StateSuspending
+	}
+	stop := false
+	_, err := s.store.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if m.State != flaps.StateStarted {
+			return nil
+		}
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		m.State, stop = transient, true
+		return nil
+	})
+	if err != nil || !stop {
+		return err
+	}
+	s.touch(app, id)
+	if suspend {
+		s.backend.Suspend(app, id)
+	} else {
+		s.backend.Stop(app, id)
+	}
+	return nil
 }
 
 // Proxy returns mudflaps' Fly Proxy, or nil when it is off. The caller serves
