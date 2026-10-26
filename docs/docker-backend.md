@@ -86,7 +86,7 @@ A machine's container is built from its config:
 | stop | Stop it with its stop signal and timeout. |
 | restart | Restart it. |
 | suspend | `docker pause`; start resumes it. |
-| update | Stop and remove the container, create a new one from the new config on the same volumes, start it. |
+| update | Stop and remove the container, create a new one from the new config on the same volumes, start it (`skip_launch`: no new container until the next start). |
 | destroy | Remove the container forcibly, then reap the machine. |
 | exec | Run the command (argv, or `cmd` split on spaces) and return stdout, stderr and the exit code; `timeout` (default 30s) bounds it; `stdin` is not supported. |
 | signal | Send the signal to the main process. |

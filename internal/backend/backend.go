@@ -94,11 +94,12 @@ type Backend interface {
 	// Suspend suspends a machine (stored in `suspending`) and settles it in
 	// `suspended`.
 	Suspend(app, machineID string)
-	// Update boots the version the server has just minted: the new config and
-	// instance_id are stored and the machine is in `replacing`. The backend
-	// replaces whatever ran the previous version and settles in `started` or
-	// `failed`.
-	Update(app, machineID string)
+	// Update moves the machine to the version the server has just minted: the
+	// new config and instance_id are stored and the machine is in
+	// `replacing`. The backend replaces whatever ran the previous version;
+	// with launch it boots the new one and settles in `started` or `failed`,
+	// without (skip_launch) it boots nothing and settles in `stopped`.
+	Update(app, machineID string, launch bool)
 	// Destroy tears a machine down (stored in `destroying`) and removes it
 	// from the store once it is gone.
 	Destroy(app, machineID string)

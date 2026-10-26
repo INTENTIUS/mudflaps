@@ -121,9 +121,14 @@ func (a *Advancer) Destroy(app, machineID string) {
 // Update settles a machine that is being replaced. The server performs the
 // version churn synchronously (minting the new instance_id and marking the prior
 // version replaced) as part of the update response; the advancer only boots the
-// new version replacing -> started.
-func (a *Advancer) Update(app, machineID string) {
+// new version replacing -> started or, without launch (skip_launch), rests it
+// replacing -> stopped.
+func (a *Advancer) Update(app, machineID string, launch bool) {
 	a.clk.AfterFunc(a.delays.Update, func() {
+		if !launch {
+			a.set(app, machineID, flaps.StateStopped, flaps.EventUpdate)
+			return
+		}
 		a.settle(app, machineID, flaps.EventUpdate)
 	})
 }

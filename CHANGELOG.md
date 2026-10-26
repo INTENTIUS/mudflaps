@@ -191,6 +191,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   machine is destroyed.
 - Every machine had the same `private_ip`. Each now gets a distinct address
   inside its app's `network_cidr`.
+- An update ignored `skip_launch` and always booted the new version. With
+  `skip_launch` the new version is recorded without booting: the machine goes
+  through `replacing` and rests in `stopped` (an `update` event, no `launch`),
+  or stays `created` if it never booted. This holds for both backends.
 
 ## [0.5.0] - 2026-07-16
 

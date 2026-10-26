@@ -621,7 +621,9 @@ var errVersionMismatch = errors.New("current_version does not match the machine'
 
 // updateMachine applies a new config and churns the instance_id (version
 // churn). A current_version that is no longer the machine's rejects it with
-// 409, changing nothing.
+// 409, changing nothing. With skip_launch the new version is not booted: a
+// machine that never booted stays created, with nothing to replace, and any
+// other is replaced and rests in stopped.
 func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
@@ -639,8 +641,8 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	// Version churn is synchronous, matching flaps: minting the new version and
 	// marking the previous one replaced is part of the update response, not a
-	// later async step. Only the boot (replacing -> started) is deferred to the
-	// advancer, so a client can immediately
+	// later async step. Only the replacement (replacing -> started, or stopped
+	// with skip_launch) is deferred to the backend, so a client can immediately
 	// GET .../wait?instance_id=<new>&state=started.
 	newInstance := id.Instance()
 	updated, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
@@ -657,14 +659,18 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 			m.Name = req.Name
 		}
 		m.MinSecretsVersion, m.SkipSecrets = req.MinSecretsVersion, req.SkipSecrets
+		state := flaps.StateReplacing
+		if req.SkipLaunch && m.State == flaps.StateCreated {
+			state = flaps.StateCreated
+		}
 		if n := len(m.Versions); n > 0 {
 			m.Versions[n-1].State = flaps.StateReplaced
 		}
 		m.InstanceID = newInstance
-		m.State = flaps.StateReplacing
+		m.State = state
 		m.Versions = append(m.Versions, flaps.MachineVersion{
 			InstanceID: newInstance,
-			State:      flaps.StateReplacing,
+			State:      state,
 		})
 		// Set UpdatedAt in the same mutation so the response reflects it (not a
 		// later touch that the returned snapshot would miss).
@@ -678,7 +684,9 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	if s.handleHostDown(w, err) || s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
 		return
 	}
-	s.backend.Update(app, mID)
+	if updated.State == flaps.StateReplacing {
+		s.backend.Update(app, mID, !req.SkipLaunch)
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 

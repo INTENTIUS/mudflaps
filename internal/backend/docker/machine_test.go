@@ -230,11 +230,32 @@ func TestLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	b.Update("demo", "m1")
+	b.Update("demo", "m1", true)
 	m = waitState(t, st, "m1", flaps.StateStarted)
 	c := fd.container("mf-demo-m1")
 	if c.ID == oldID || c.Spec.Image != "app:2" || !c.State.Running || m.Events[0].Type != flaps.EventUpdate {
 		t.Fatalf("after update: container %+v, events %+v", c, m.Events)
+	}
+
+	// update without launch (skip_launch): the old container goes, no new one
+	// runs, and the next start builds it from the new config.
+	if _, err := st.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.Config.Image = "app:1"
+		m.State = flaps.StateReplacing
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	b.Update("demo", "m1", false)
+	m = waitState(t, st, "m1", flaps.StateStopped)
+	if c := fd.container("mf-demo-m1"); c != nil || m.Events[0].Type != flaps.EventUpdate {
+		t.Fatalf("after update without launch: container %+v, events %+v", c, m.Events)
+	}
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Start("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	if c := fd.container("mf-demo-m1"); c == nil || c.Spec.Image != "app:1" || !c.State.Running {
+		t.Fatalf("start after update without launch: container %+v", c)
 	}
 
 	// destroy removes the container and reaps the machine.

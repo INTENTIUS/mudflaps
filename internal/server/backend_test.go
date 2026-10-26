@@ -76,9 +76,9 @@ func (b *recordingBackend) Suspend(app, id string) {
 	b.Backend.Suspend(app, id)
 }
 
-func (b *recordingBackend) Update(app, id string) {
-	_ = b.record("Update %s/%s", app, id)
-	b.Backend.Update(app, id)
+func (b *recordingBackend) Update(app, id string, launch bool) {
+	_ = b.record("Update %s/%s launch=%t", app, id, launch)
+	b.Backend.Update(app, id, launch)
 }
 
 func (b *recordingBackend) Destroy(app, id string) {
@@ -259,7 +259,7 @@ func TestServerDrivesBackend(t *testing.T) {
 		"Start " + key,
 		"Restart " + key,
 		"Suspend " + key,
-		"Update " + key,
+		"Update " + key + " launch=true",
 		"Signal " + key + " SIGTERM",
 		"Exec " + key + " echo hi",
 		"Ps " + key,

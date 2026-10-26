@@ -279,7 +279,7 @@ func TestIntegrationMachineLifecycle(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	b.Update("demo", "m1")
+	b.Update("demo", "m1", true)
 	waitState(t, st, "m1", flaps.StateStarted)
 	if got := execOK(t, b, "m1", "/machine", "env", "GREETING"); got.Stdout != "updated\n" {
 		t.Fatalf("GREETING after update = %q", got.Stdout)

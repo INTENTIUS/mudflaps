@@ -26,7 +26,9 @@ stateDiagram-v2
     suspending --> suspended
     suspended --> starting: POST start (resume)
     started --> replacing: POST update
+    stopped --> replacing: POST update
     replacing --> started: new instance_id
+    replacing --> stopped: new instance_id (skip_launch)
     started --> destroying: DELETE ?force=true
     stopped --> destroying: DELETE
     suspended --> destroying: DELETE
@@ -43,9 +45,11 @@ The states the emulator actually enters fall into three groups:
 - Terminal: `destroyed` (a destroyed machine is reaped from the store), and
   `replaced` for a superseded version.
 
-A `skip_launch` create rests directly at `created` rather than booting. A
-destroyed machine is removed, so a subsequent operation returns `404` rather
-than resurrecting it.
+A `skip_launch` create rests directly at `created` rather than booting. An
+update with `skip_launch` records the new version without booting it: the
+machine is replaced and rests in `stopped`, or stays `created` if it never
+booted. A destroyed machine is removed, so a subsequent operation returns
+`404` rather than resurrecting it.
 
 A bare `DELETE` destroys only a machine at rest — `stopped`, `suspended` or
 `failed`, the states of the spec's list that mudflaps has (it has no `pending`

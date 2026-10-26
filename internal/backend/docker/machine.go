@@ -182,8 +182,10 @@ func (b *Backend) Suspend(app, machineID string) {
 
 // Update replaces the container with one built from the new config: the old
 // one is stopped as config.stop_config says and removed, its named volumes
-// stay, and the new one boots on them.
-func (b *Backend) Update(app, machineID string) {
+// stay, and the new one boots on them. Without launch (skip_launch) nothing
+// boots: the machine rests in stopped without a container, and its next start
+// creates one from the new config.
+func (b *Backend) Update(app, machineID string, launch bool) {
 	b.enqueue(app, machineID, "update", func(ctx context.Context) error {
 		name := b.containerName(app, machineID)
 		if err := b.client.StopContainer(ctx, name, "", nil); err != nil && !IsNotFound(err) {
@@ -192,6 +194,10 @@ func (b *Backend) Update(app, machineID string) {
 		if err := b.client.RemoveContainer(ctx, name, true); err != nil && !IsNotFound(err) {
 			b.settle(app, machineID, flaps.StateFailed, flaps.EventUpdate)
 			return err
+		}
+		if !launch {
+			b.settle(app, machineID, flaps.StateStopped, flaps.EventUpdate)
+			return nil
 		}
 		return b.boot(ctx, app, machineID, flaps.EventUpdate)
 	})

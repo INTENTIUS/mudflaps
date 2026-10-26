@@ -314,6 +314,84 @@ func TestUpdateReturnsNewInstanceIDSynchronously(t *testing.T) {
 	}
 }
 
+// TestUpdateWithSkipLaunch: an update with skip_launch records the new version
+// without booting it. A machine that has run is replaced and rests in
+// stopped, with an update event and no launch; one that never booted stays
+// created.
+func TestUpdateWithSkipLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		from       string // "started", "stopped" or "created"
+		transient  flaps.MachineState
+		wantResult flaps.MachineState
+	}{
+		{"started", "started", flaps.StateReplacing, flaps.StateStopped},
+		{"stopped", "stopped", flaps.StateReplacing, flaps.StateStopped},
+		{"never booted", "created", flaps.StateCreated, flaps.StateCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			var m flaps.Machine
+			if tc.from == "created" {
+				if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{AppName: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+					t.Fatalf("create app = %d %s", code, body)
+				}
+				_, body := h.do(http.MethodPost, "/v1/apps/demo/machines",
+					flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx"}, SkipLaunch: true}, nil)
+				h.mustJSON(body, &m)
+			} else {
+				m = h.createStartedMachine("demo")
+			}
+			if tc.from == "stopped" {
+				if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/stop", nil, nil); code != http.StatusOK {
+					t.Fatalf("stop = %d %s", code, body)
+				}
+				h.clk.Advance(time.Hour)
+			}
+
+			code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID,
+				flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}, SkipLaunch: true}, nil)
+			if code != http.StatusOK {
+				t.Fatalf("update = %d %s", code, body)
+			}
+			var resp flaps.Machine
+			h.mustJSON(body, &resp)
+			if resp.State != tc.transient || resp.InstanceID == m.InstanceID {
+				t.Fatalf("update response: state %q instance %q, want %q and a new instance", resp.State, resp.InstanceID, tc.transient)
+			}
+
+			h.clk.Advance(time.Hour)
+			_, body = h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID, nil, nil)
+			var got flaps.Machine
+			h.mustJSON(body, &got)
+			if got.State != tc.wantResult || got.InstanceID != resp.InstanceID || got.Config.Image != "nginx:2" {
+				t.Fatalf("after update: state %q instance %q image %q, want %q, %q, nginx:2",
+					got.State, got.InstanceID, got.Config.Image, tc.wantResult, resp.InstanceID)
+			}
+			if tc.from != "created" {
+				if ev := got.Events[0]; ev.Type != flaps.EventUpdate || ev.Status != string(flaps.StateStopped) {
+					t.Fatalf("last event = %+v, want update/stopped", ev)
+				}
+			}
+			launches := func(events []flaps.MachineEvent) (n int) {
+				for _, ev := range events {
+					if ev.Type == flaps.EventLaunch {
+						n++
+					}
+				}
+				return n
+			}
+			if launches(got.Events) != launches(resp.Events) {
+				t.Fatalf("the update launched the machine: %+v", got.Events)
+			}
+			code, _ = h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID+"/wait?state="+string(tc.wantResult)+"&instance_id="+resp.InstanceID+"&timeout=5", nil, nil)
+			if code != http.StatusOK {
+				t.Fatalf("wait %s on the new instance = %d", tc.wantResult, code)
+			}
+		})
+	}
+}
+
 // TestAcquireLeaseConflictReturnsHeldLease asserts that a second acquire on a
 // held lease returns a MachineLease envelope (status/code/message + holder), not
 // a plain error — and that the holder's nonce is never leaked.
