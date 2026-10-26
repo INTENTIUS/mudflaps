@@ -81,6 +81,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Creating or updating a machine so that it mounts a volume another machine
   holds answers `412` (`failed_precondition`) and changes nothing; it used to
   succeed and leave the volume with its holder.
+- Deleting a volume that is attached to a machine answers `412`
+  (`failed_precondition`) and leaves the volume; it used to delete it.
 
 ### Fixed
 

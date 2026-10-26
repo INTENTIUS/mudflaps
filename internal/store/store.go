@@ -561,13 +561,17 @@ func (s *Store) UpdateVolume(app, id string, fn func(v *flaps.Volume) error) (fl
 	return *cloneVolume(v), nil
 }
 
-// DeleteVolume removes a volume and returns a copy of what was removed.
+// DeleteVolume removes a volume and returns a copy of what was removed. A
+// volume attached to a machine is refused with a *VolumeHeldError.
 func (s *Store) DeleteVolume(app, id string) (flaps.Volume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	v, err := s.lookupVolume(app, id)
 	if err != nil {
 		return flaps.Volume{}, err
+	}
+	if v.AttachedMachine != nil {
+		return flaps.Volume{}, &VolumeHeldError{VolumeID: id, MachineID: *v.AttachedMachine}
 	}
 	out := *cloneVolume(v)
 	delete(s.apps[app].volumes, id)

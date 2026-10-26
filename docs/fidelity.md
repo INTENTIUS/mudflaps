@@ -178,8 +178,9 @@ updating a machine so that it mounts a volume another machine holds answers
 `412` with a `failed_precondition: volume … is attached to machine …` message
 and changes nothing; the spec documents no code for this, so mudflaps uses the
 `failed_precondition` flaps gives a refused destroy. A mount that names no
-volume of the app is still ignored, where real Fly would reject it. Deleting an
-attached volume is not refused either.
+volume of the app is still ignored, where real Fly would reject it. Deleting a
+volume that is attached to a machine is refused the same way (`412`,
+`failed_precondition`) until the machine is destroyed and reaped.
 
 At creation `snapshot_retention` (days, default 5) and `auto_backup_enabled`
 (default `true`) are kept and always present on the wire, as in fly-go;

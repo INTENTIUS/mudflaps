@@ -202,6 +202,11 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
+	// A volume attached to a machine is refused before the backend sees it.
+	if v.AttachedMachine != nil {
+		s.handleVolumeHeld(w, &store.VolumeHeldError{VolumeID: v.ID, MachineID: *v.AttachedMachine})
+		return
+	}
 	// Release the backend's volume first: on failure the record stays, so the
 	// client can retry instead of losing track of the volume.
 	if err := s.backend.DestroyVolume(r.Context(), app, v); err != nil {
@@ -209,7 +214,7 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	deleted, err := s.store.DeleteVolume(app, vol)
-	if s.handleVolumeLookup(w, err) {
+	if s.handleVolumeHeld(w, err) || s.handleVolumeLookup(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, deleted)

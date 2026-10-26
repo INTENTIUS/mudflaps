@@ -2,6 +2,7 @@ package server
 
 import (
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -307,5 +308,46 @@ func TestMountingAHeldVolumeIsRefused(t *testing.T) {
 	h.mustJSON(body, &machines)
 	if len(machines) != 2 {
 		t.Fatalf("machines = %d, want 2 (the refused create stored nothing)", len(machines))
+	}
+}
+
+// TestDeletingAnAttachedVolumeIsRefused: a volume attached to a machine cannot
+// be deleted (412); once the machine is gone it can.
+func TestDeletingAnAttachedVolumeIsRefused(t *testing.T) {
+	h, rec := newRecordingHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{
+		Image: "nginx", Mounts: []flaps.MachineMount{{Volume: vol.ID, Path: "/data"}},
+	}}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("create machine: %d %s", code, body)
+	}
+	var m flaps.Machine
+	h.mustJSON(body, &m)
+	h.clk.Advance(time.Hour)
+
+	code, body = h.do(http.MethodDelete, "/v1/apps/demo/volumes/"+vol.ID, nil, nil)
+	if code != http.StatusPreconditionFailed {
+		t.Fatalf("delete an attached volume = %d %s, want 412", code, body)
+	}
+	if e := decodeFlyGoError(t, body); !strings.Contains(e.Error, m.ID) {
+		t.Fatalf("412 body = %s, want it to name the machine", body)
+	}
+	h.getVolume("demo", vol.ID) // still there
+	for _, call := range rec.log() {
+		if strings.HasPrefix(call, "DestroyVolume") {
+			t.Fatalf("the backend was asked to destroy an attached volume: %v", rec.log())
+		}
+	}
+
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID+"?force=true", nil, nil); code != http.StatusOK {
+		t.Fatalf("destroy machine: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/volumes/"+vol.ID, nil, nil); code != http.StatusOK {
+		t.Fatalf("delete the released volume = %d %s, want 200", code, body)
 	}
 }
