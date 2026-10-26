@@ -69,6 +69,8 @@ type fakeNetwork struct {
 	Name    string
 	Labels  map[string]string
 	Members map[string]bool // containers connected after creation
+	// Endpoints is how each member was connected, by container ID.
+	Endpoints map[string]EndpointSettings
 }
 
 type fakeVolume struct {
@@ -278,6 +280,17 @@ func (fd *fakeDaemon) network(ref string) *fakeNetwork {
 	return nil
 }
 
+// endpoint returns how a container was connected to a network.
+func (fd *fakeDaemon) endpoint(network, container string) (EndpointSettings, bool) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	n, c := fd.network(network), fd.find(container)
+	if n == nil || c == nil || !n.Members[c.ID] {
+		return EndpointSettings{}, false
+	}
+	return n.Endpoints[c.ID], true
+}
+
 // networkMembers returns the containers connected to a network after creation.
 func (fd *fakeDaemon) networkMembers(ref string) []string {
 	fd.mu.Lock()
@@ -384,7 +397,10 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			fakeError(w, 404, "network "+seg[1]+" not found")
 			return
 		}
-		var in struct{ Container string }
+		var in struct {
+			Container      string
+			EndpointConfig EndpointSettings
+		}
 		_ = json.NewDecoder(r.Body).Decode(&in)
 		c := fd.find(in.Container)
 		if c == nil {
@@ -392,14 +408,32 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if n.Members == nil {
-			n.Members = map[string]bool{}
+			n.Members, n.Endpoints = map[string]bool{}, map[string]EndpointSettings{}
 		}
-		if seg[2] == "connect" {
-			n.Members[c.ID] = true
-		} else {
+		switch {
+		case seg[2] == "connect":
+			n.Members[c.ID], n.Endpoints[c.ID] = true, in.EndpointConfig
+		case !n.Members[c.ID]:
+			fakeError(w, 500, "container "+c.ID+" is not connected to network "+n.Name)
+			return
+		default:
 			delete(n.Members, c.ID)
+			delete(n.Endpoints, c.ID)
 		}
 		w.WriteHeader(200)
+	case r.Method == http.MethodGet && len(seg) == 2 && seg[0] == "networks":
+		n := fd.network(seg[1])
+		if n == nil {
+			fakeError(w, 404, "network "+seg[1]+" not found")
+			return
+		}
+		out := Network{ID: n.ID, Name: n.Name, Labels: n.Labels, Containers: map[string]NetworkMember{}}
+		for _, c := range fd.containers {
+			if (c.State.Running && c.Spec.HostConfig.NetworkMode == n.Name) || n.Members[c.ID] {
+				out.Containers[c.ID] = NetworkMember{Name: c.Name}
+			}
+		}
+		writeJSONFake(w, 200, out)
 	case r.Method == http.MethodDelete && len(seg) == 2 && seg[0] == "networks":
 		for id, n := range fd.networks {
 			if id == seg[1] || n.Name == seg[1] {

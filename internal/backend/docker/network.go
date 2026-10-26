@@ -64,23 +64,42 @@ func (b *Backend) resolveSelf(ctx context.Context) error {
 	return nil
 }
 
-// joinNetwork attaches mudflaps' own container, when it runs in one, to an
-// app's network so it can reach the app's machines.
+// joinNetwork attaches to an app's network mudflaps' own container, when it
+// runs in one, so it can reach the app's machines; and the shared containers,
+// with their aliases, so the machines can reach them.
 func (b *Backend) joinNetwork(ctx context.Context, network string) error {
-	if b.self == "" {
-		return nil
+	if b.self != "" {
+		if err := b.client.ConnectNetwork(ctx, network, b.self, nil); err != nil {
+			return err
+		}
 	}
-	return b.client.ConnectNetwork(ctx, network, b.self)
+	for _, sc := range b.cfg.SharedContainers {
+		var ep *EndpointSettings
+		if sc.Alias != "" {
+			ep = &EndpointSettings{Aliases: []string{sc.Alias}}
+		}
+		if err := b.client.ConnectNetwork(ctx, network, sc.Name, ep); err != nil {
+			return fmt.Errorf("shared container %s: %w", sc.Name, err)
+		}
+	}
+	return nil
 }
 
-// leaveNetwork detaches mudflaps' own container from a network before the
-// network is removed (Docker refuses to remove one with endpoints).
+// leaveNetwork detaches every container still attached to a network —
+// mudflaps' own, the shared ones — before the network is removed: Docker
+// refuses to remove a network with endpoints.
 func (b *Backend) leaveNetwork(ctx context.Context, network string) {
-	if b.self == "" {
+	n, err := b.client.InspectNetwork(ctx, network)
+	if err != nil {
+		if !IsNotFound(err) {
+			b.log.Debug("docker: inspecting a network to leave it failed", "network", network, "err", err)
+		}
 		return
 	}
-	if err := b.client.DisconnectNetwork(ctx, network, b.self, true); err != nil && !IsNotFound(err) {
-		b.log.Debug("docker: leaving network failed", "network", network, "err", err)
+	for id := range n.Containers {
+		if err := b.client.DisconnectNetwork(ctx, network, id, true); err != nil && !IsNotFound(err) {
+			b.log.Debug("docker: leaving network failed", "network", network, "container", id, "err", err)
+		}
 	}
 }
 

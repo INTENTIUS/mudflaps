@@ -22,6 +22,7 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-ping-interval` | `MUDFLAPS_DOCKER_PING_INTERVAL` | `5s` | How often mudflaps pings the daemon (see [Host status](#host-status)). |
 | `-docker-ping-failures` | `MUDFLAPS_DOCKER_PING_FAILURES` | `3` | Failed pings in a row before every host is `unreachable`. |
 | `-docker-helper-image` | `MUDFLAPS_DOCKER_HELPER_IMAGE` | — | Image that copies a volume's data for [snapshots](#volume-snapshots) when no machine has run on the volume; never pulled. |
+| `-docker-shared-containers` | `MUDFLAPS_DOCKER_SHARED_CONTAINERS` | — | Containers that join every app's network, as `name[:alias],…` (see [Shared containers](#shared-containers)). |
 | `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
 | `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
@@ -144,6 +145,25 @@ as the app is created and leaves it before the network is removed. It knows
 its own container from `MUDFLAPS_DOCKER_SELF`, or finds it on its own from
 `/proc/self/mountinfo` (Docker bind-mounts `/etc/hostname` from the container's
 directory).
+
+## Shared containers
+
+Machines sometimes need a service that runs next to mudflaps rather than on
+Fly — in tests, say, a mail server that catches what the app sends. List such
+containers, by name or ID, in `MUDFLAPS_DOCKER_SHARED_CONTAINERS`
+(`name[:alias],…`): each joins every app's network as the app is created, with
+its alias when one is given, so the machines reach it by its container name
+or by that alias:
+
+```sh
+MUDFLAPS_DOCKER_SHARED_CONTAINERS=myproject-mailpit-1:mailpit
+```
+
+mudflaps does not manage those containers: it only attaches them, and detaches
+them — with anything else still attached — before it removes the network. A
+shared container that does not exist when an app is created fails that
+creation (`500`) and leaves nothing behind; mudflaps warns at start about one
+it cannot find yet.
 
 ## /.fly/api
 

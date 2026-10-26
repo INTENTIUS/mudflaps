@@ -104,3 +104,65 @@ func TestSelfJoinsAppNetworks(t *testing.T) {
 		t.Fatalf("Clean left %+v", nets)
 	}
 }
+
+// TestSharedContainersJoinAppNetworks: the shared containers join every app
+// network as it is created, with their aliases, and leave it before it is
+// removed; one that does not exist fails the app's creation, leaving nothing.
+func TestSharedContainersJoinAppNetworks(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["mailpit:1"] = true
+	cl := fd.client()
+	ctx := t.Context()
+	mailID, _ := cl.CreateContainer(ctx, "compose-mailpit-1", "", ContainerSpec{Image: "mailpit:1"})
+	_ = cl.StartContainer(ctx, mailID)
+	otherID, _ := cl.CreateContainer(ctx, "compose-other-1", "", ContainerSpec{Image: "mailpit:1"})
+
+	cfg := testConfig(fd)
+	cfg.SharedContainers = []SharedContainer{{Name: "compose-mailpit-1", Alias: "mailpit"}, {Name: "compose-other-1"}}
+	b, err := Open(ctx, cfg, store.New(), nil, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	if ep, ok := fd.endpoint("mf-demo", mailID); !ok || !slices.Equal(ep.Aliases, []string{"mailpit"}) {
+		t.Fatalf("mailpit on the app network: %v, aliases %v; want joined as mailpit", ok, ep.Aliases)
+	}
+	if ep, ok := fd.endpoint("mf-demo", otherID); !ok || len(ep.Aliases) != 0 {
+		t.Fatalf("other on the app network: %v, aliases %v; want joined without aliases", ok, ep.Aliases)
+	}
+	if err := b.DestroyApp(ctx, "demo"); err != nil {
+		t.Fatalf("DestroyApp with shared containers joined: %v", err)
+	}
+	if nets, _ := cl.ListNetworks(ctx, []string{LabelApp + "=demo"}); len(nets) != 0 {
+		t.Fatalf("network left: %+v", nets)
+	}
+
+	// A shared container that is gone fails the creation, and the network
+	// goes with it.
+	_ = cl.RemoveContainer(ctx, otherID, true)
+	if err := b.CreateApp(ctx, flaps.App{Name: "again"}); err == nil || !strings.Contains(err.Error(), "compose-other-1") {
+		t.Fatalf("CreateApp without a shared container = %v, want an error naming it", err)
+	}
+	if nets, _ := cl.ListNetworks(ctx, []string{LabelNamespace + "=test"}); len(nets) != 0 {
+		t.Fatalf("network left after a failed creation: %+v", nets)
+	}
+}
+
+func TestParseSharedContainers(t *testing.T) {
+	got, err := ParseSharedContainers(" compose-mailpit-1:mailpit, db ,,")
+	want := []SharedContainer{{Name: "compose-mailpit-1", Alias: "mailpit"}, {Name: "db"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Fatalf("ParseSharedContainers = %+v, %v; want %+v", got, err, want)
+	}
+	if got, err := ParseSharedContainers(""); err != nil || got != nil {
+		t.Fatalf("empty = %+v, %v; want none", got, err)
+	}
+	for _, bad := range []string{":alias", "a b", "name:bad alias", "-x"} {
+		if _, err := ParseSharedContainers(bad); err == nil {
+			t.Errorf("ParseSharedContainers(%q) accepted", bad)
+		}
+	}
+}

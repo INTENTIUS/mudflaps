@@ -111,6 +111,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the image of the volume's last machine, or `MUDFLAPS_DOCKER_HELPER_IMAGE`
   (never pulled). The data goes when the snapshot expires, with its app, and
   with the namespace's data dir.
+- Docker backend: `-docker-shared-containers` (`MUDFLAPS_DOCKER_SHARED_CONTAINERS`,
+  `name[:alias],…`) attaches containers mudflaps does not manage — a mail
+  server of the same Compose project, say — to every app's network as it is
+  created, with an optional alias, so the machines reach them by name. They
+  are detached before the network is removed.
 
 ### Changed
 

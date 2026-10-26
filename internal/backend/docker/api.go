@@ -14,11 +14,18 @@ import (
 
 // ---- networks ----
 
-// Network is one entry of GET /networks.
+// Network is one entry of GET /networks, or GET /networks/{id}, which also
+// lists the containers attached (by ID).
 type Network struct {
-	ID     string            `json:"Id"`
-	Name   string            `json:"Name"`
-	Labels map[string]string `json:"Labels"`
+	ID         string                   `json:"Id"`
+	Name       string                   `json:"Name"`
+	Labels     map[string]string        `json:"Labels"`
+	Containers map[string]NetworkMember `json:"Containers,omitempty"`
+}
+
+// NetworkMember is a container attached to a network.
+type NetworkMember struct {
+	Name string `json:"Name"`
 }
 
 // CreateNetwork creates a bridge network and returns its ID. internal stays
@@ -32,10 +39,14 @@ func (c *Client) CreateNetwork(ctx context.Context, name string, labels map[stri
 	return out.ID, err
 }
 
-// ConnectNetwork attaches a container to a network.
-func (c *Client) ConnectNetwork(ctx context.Context, network, container string) error {
-	return c.do(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/connect", nil,
-		map[string]any{"Container": container}, nil)
+// ConnectNetwork attaches a container to a network; endpoint, when not nil,
+// configures the attachment (its aliases).
+func (c *Client) ConnectNetwork(ctx context.Context, network, container string, endpoint *EndpointSettings) error {
+	in := map[string]any{"Container": container}
+	if endpoint != nil {
+		in["EndpointConfig"] = endpoint
+	}
+	return c.do(ctx, http.MethodPost, "/networks/"+url.PathEscape(network)+"/connect", nil, in, nil)
 }
 
 // DisconnectNetwork detaches a container from a network; force detaches it
@@ -48,6 +59,13 @@ func (c *Client) DisconnectNetwork(ctx context.Context, network, container strin
 // RemoveNetwork removes a network by ID or name.
 func (c *Client) RemoveNetwork(ctx context.Context, id string) error {
 	return c.do(ctx, http.MethodDelete, "/networks/"+url.PathEscape(id), nil, nil, nil)
+}
+
+// InspectNetwork inspects a network by ID or name.
+func (c *Client) InspectNetwork(ctx context.Context, id string) (Network, error) {
+	var out Network
+	err := c.do(ctx, http.MethodGet, "/networks/"+url.PathEscape(id), nil, nil, &out)
+	return out, err
 }
 
 // ListNetworks lists the networks carrying every label given ("k=v" or "k").

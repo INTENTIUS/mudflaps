@@ -65,6 +65,36 @@ type Config struct {
 	// run the last machine's image). It must be present on the daemon:
 	// mudflaps never pulls it.
 	HelperImage string
+	// SharedContainers are containers mudflaps does not manage — say, a mail
+	// server of the same Compose project — that join every app's network as
+	// it is created, so the app's machines reach them by name or alias. They
+	// leave it before it is removed.
+	SharedContainers []SharedContainer
+}
+
+// SharedContainer is a container that joins every app's network: Name is its
+// name or ID, Alias (optional) one more name it answers to there.
+type SharedContainer struct {
+	Name  string
+	Alias string
+}
+
+// ParseSharedContainers parses MUDFLAPS_DOCKER_SHARED_CONTAINERS:
+// "name[:alias],…" (empty: none).
+func ParseSharedContainers(s string) ([]SharedContainer, error) {
+	var out []SharedContainer
+	for item := range strings.SplitSeq(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		name, alias, _ := strings.Cut(item, ":")
+		if !dockerName.MatchString(name) || (alias != "" && !dockerName.MatchString(alias)) {
+			return nil, fmt.Errorf("shared container %q: want name[:alias], with letters, digits, '_', '.' or '-'", item)
+		}
+		out = append(out, SharedContainer{Name: name, Alias: alias})
+	}
+	return out, nil
 }
 
 // DefaultConfig is the configuration used when nothing is overridden.
@@ -190,6 +220,11 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	}
 	if err := b.setupFlyAPI(); err != nil {
 		return nil, err
+	}
+	for _, sc := range cfg.SharedContainers {
+		if _, err := client.InspectContainer(ctx, sc.Name); err != nil {
+			log.Warn("docker shared container not found: creating an app fails until it exists", "container", sc.Name, "err", err)
+		}
 	}
 	b.ctx, b.cancel = context.WithCancel(context.Background())
 	b.watchers.Add(2)
@@ -341,8 +376,8 @@ func firstName(names []string) string {
 // ---- apps ----
 
 // CreateApp creates the app's bridge network — not internal: machines can
-// reach the outside, as on Fly — and joins mudflaps' own container to it when
-// it runs in one.
+// reach the outside, as on Fly — and joins to it mudflaps' own container,
+// when it runs in one, and the shared containers.
 func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
 	b.closeApp(app.Name, false) // a new app, even if one had its name
 	id, err := b.client.CreateNetwork(ctx, b.networkName(app.Name), b.labels(LabelApp, app.Name))
@@ -350,6 +385,7 @@ func (b *Backend) CreateApp(ctx context.Context, app flaps.App) error {
 		return err
 	}
 	if err := b.joinNetwork(ctx, id); err != nil {
+		b.leaveNetwork(ctx, id)
 		_ = b.client.RemoveNetwork(ctx, id)
 		return fmt.Errorf("joining the app network: %w", err)
 	}
