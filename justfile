@@ -27,7 +27,7 @@ race:
 # (MUDFLAPS_DOCKER_HOST to point elsewhere). They build a FROM scratch image
 # and pull nothing.
 test-docker:
-    go test -tags docker -count=1 -run Integration ./internal/backend/docker/
+    go test -tags docker -count=1 -run Integration ./internal/backend/docker/ ./internal/server/
 
 # Lint with golangci-lint (matches CI).
 lint:

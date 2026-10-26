@@ -3,7 +3,12 @@
 // the tests exec in it (its image is FROM scratch, so there is no shell).
 //
 //	machine [serve]          run until SIGTERM or SIGINT (then exit 0);
-//	                         CRASH_AFTER=<duration> CRASH_CODE=<n> exit early
+//	                         CRASH_AFTER=<duration> CRASH_CODE=<n> exit early;
+//	                         with PORT=<n>, serve HTTP there:
+//	                           /             "hello from <FLY_MACHINE_ID>"
+//	                           /whoami       the process's uid
+//	                           /flyapi?path= GET path on /.fly/api, answer "<status> <body>"
+//	                           /suspend-self suspend this machine through /.fly/api
 //	machine echo ARGS…       print ARGS to stdout
 //	machine stderr ARGS…     print ARGS to stderr
 //	machine exit N           exit with code N
@@ -13,7 +18,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
@@ -54,8 +63,12 @@ func main() {
 }
 
 // serve waits for SIGTERM or SIGINT, or exits on its own after CRASH_AFTER
-// with CRASH_CODE. As PID 1 it ignores the signals it does not handle.
+// with CRASH_CODE; with PORT it also serves HTTP. As PID 1 it ignores the
+// signals it does not handle.
 func serve() {
+	if port := os.Getenv("PORT"); port != "" {
+		go serveHTTP(port)
+	}
 	if after := os.Getenv("CRASH_AFTER"); after != "" {
 		d, err := time.ParseDuration(after)
 		if err != nil {
@@ -68,6 +81,51 @@ func serve() {
 	signal.Notify(sig, syscall.SIGTERM, syscall.SIGINT)
 	<-sig
 	os.Exit(0)
+}
+
+// flyAPI is an HTTP client for the machine's /.fly/api socket.
+var flyAPI = &http.Client{Transport: &http.Transport{
+	DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, "unix", "/.fly/api")
+	},
+}}
+
+func serveHTTP(port string) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, "hello from", os.Getenv("FLY_MACHINE_ID"))
+	})
+	mux.HandleFunc("/whoami", func(w http.ResponseWriter, _ *http.Request) {
+		fmt.Fprintln(w, os.Getuid())
+	})
+	mux.HandleFunc("/flyapi", func(w http.ResponseWriter, r *http.Request) {
+		resp, err := flyAPI.Get("http://flaps" + r.URL.Query().Get("path"))
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, _ := io.ReadAll(resp.Body)
+		fmt.Fprintf(w, "%d %s", resp.StatusCode, body)
+	})
+	mux.HandleFunc("/suspend-self", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		fmt.Fprintln(w, "suspending")
+		go func() {
+			time.Sleep(200 * time.Millisecond) // let the answer leave first
+			path := "/v1/apps/" + os.Getenv("FLY_APP_NAME") + "/machines/" + os.Getenv("FLY_MACHINE_ID") + "/suspend"
+			resp, err := flyAPI.Post("http://flaps"+path, "application/json", nil)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "suspend-self:", err)
+				return
+			}
+			_ = resp.Body.Close()
+		}()
+	})
+	if err := http.ListenAndServe(":"+port, mux); err != nil {
+		fail(err)
+	}
 }
 
 func fail(err error) {

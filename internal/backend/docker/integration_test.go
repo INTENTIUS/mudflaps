@@ -18,12 +18,8 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,69 +81,60 @@ func randomHex(n int) string {
 }
 
 // buildImage compiles testdata/machine for linux/amd64 and builds it into a
-// FROM scratch image through the Engine's build endpoint.
+// FROM scratch image that runs as 1000:1000 (a non-root process, with /data
+// its own so a fresh volume mounted there is writable).
 func buildImage(ctx context.Context, c *Client) error {
-	dir, err := os.MkdirTemp("", "mudflaps-itest-")
+	ctxTar, err := machineImageContext(ctx, "./testdata/machine")
 	if err != nil {
 		return err
 	}
-	defer func() { _ = os.RemoveAll(dir) }()
-	bin := filepath.Join(dir, "machine")
-	build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", bin, "./testdata/machine")
+	return c.BuildImage(ctx, itImage, "linux/amd64", ctxTar)
+}
+
+// machineImageContext builds the tar build context of the workload image from
+// the program in dir.
+func machineImageContext(ctx context.Context, dir string) (io.Reader, error) {
+	tmp, err := os.MkdirTemp("", "mudflaps-itest-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	bin := filepath.Join(tmp, "machine")
+	build := exec.CommandContext(ctx, "go", "build", "-trimpath", "-o", bin, dir)
 	build.Env = append(os.Environ(), "CGO_ENABLED=0", "GOOS=linux", "GOARCH=amd64")
 	if out, err := build.CombinedOutput(); err != nil {
-		return fmt.Errorf("go build: %v: %s", err, out)
+		return nil, fmt.Errorf("go build: %v: %s", err, out)
 	}
 	binary, err := os.ReadFile(bin)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
-	dockerfile := "FROM scratch\nCOPY machine /machine\nENTRYPOINT [\"/machine\"]\n"
+	dockerfile := "FROM scratch\nCOPY machine /machine\nCOPY --chown=1000:1000 data /data\nUSER 1000:1000\nENTRYPOINT [\"/machine\"]\n"
+	if err := tw.WriteHeader(&tar.Header{Name: "data/", Mode: 0o755, Typeflag: tar.TypeDir}); err != nil {
+		return nil, err
+	}
 	for _, f := range []struct {
 		name string
 		mode int64
 		data []byte
 	}{{"Dockerfile", 0o644, []byte(dockerfile)}, {"machine", 0o755, binary}} {
 		if err := tw.WriteHeader(&tar.Header{Name: f.name, Mode: f.mode, Size: int64(len(f.data)), Typeflag: tar.TypeReg}); err != nil {
-			return err
+			return nil, err
 		}
 		if _, err := tw.Write(f.data); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if err := tw.Close(); err != nil {
-		return err
+		return nil, err
 	}
-	q := url.Values{"t": {itImage}, "rm": {"true"}, "forcerm": {"true"}, "platform": {"linux/amd64"}, "version": {"1"}}
-	resp, err := c.send(ctx, http.MethodPost, "/v"+c.APIVersion()+"/build", q, &buf, "application/x-tar")
-	if err != nil {
-		return err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	dec := json.NewDecoder(resp.Body)
-	for {
-		var msg struct {
-			Error string `json:"error"`
-		}
-		if err := dec.Decode(&msg); errors.Is(err, io.EOF) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		if msg.Error != "" {
-			return errors.New(msg.Error)
-		}
-	}
+	return &buf, nil
 }
 
 func removeImage(ctx context.Context, c *Client) error {
-	resp, err := c.send(ctx, http.MethodDelete, "/v"+c.APIVersion()+"/images/"+itImage, url.Values{"force": {"true"}}, nil, "")
-	if err != nil {
-		return err
-	}
-	return decodeBody(resp, nil)
+	return c.RemoveImage(ctx, itImage, true)
 }
 
 // leftovers lists what the run's namespace still holds, removing it so a
@@ -185,7 +172,8 @@ func openReal(t *testing.T) (*Backend, *store.Store) {
 	if _, err := st.CreateApp(flaps.App{Name: "demo"}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Host: itHost, Prefix: "mfit-" + strings.TrimPrefix(itNamespace, "itest-") + "-", Namespace: itNamespace, Platform: "linux/amd64"}
+	cfg := Config{Host: itHost, Prefix: "mfit-" + strings.TrimPrefix(itNamespace, "itest-") + "-", Namespace: itNamespace,
+		Platform: "linux/amd64", FlyAPIDir: t.TempDir()}
 	b, err := Open(t.Context(), cfg, st, nil, nil)
 	if err != nil {
 		t.Fatalf("Open: %v", err)
@@ -355,7 +343,7 @@ func TestIntegrationLeftovers(t *testing.T) {
 	if _, err := client.CreateNetwork(ctx, "mfit-left-"+strings.TrimPrefix(itNamespace, "itest-"), map[string]string{LabelNamespace: ns}); err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{Host: itHost, Prefix: "mfit-", Namespace: ns, Platform: "linux/amd64"}
+	cfg := Config{Host: itHost, Prefix: "mfit-", Namespace: ns, Platform: "linux/amd64", FlyAPIDir: t.TempDir()}
 	if _, err := Open(ctx, cfg, store.New(), nil, nil); err == nil {
 		t.Fatal("Open succeeded over a leftover network")
 	}

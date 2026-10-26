@@ -89,6 +89,43 @@ func (c *Client) ListVolumes(ctx context.Context, labels []string) ([]Volume, er
 
 // ---- images ----
 
+// BuildImage builds an image tagged tag for platform from a tar build context
+// (a Dockerfile at its root), reading the daemon's progress stream to the end
+// and returning the first error it reports. It uses the classic builder.
+func (c *Client) BuildImage(ctx context.Context, tag, platform string, buildContext io.Reader) error {
+	if c.version == "" {
+		return errors.New("docker client: API version not negotiated")
+	}
+	q := url.Values{"t": {tag}, "rm": {"true"}, "forcerm": {"true"}, "version": {"1"}}
+	if platform != "" {
+		q.Set("platform", platform)
+	}
+	resp, err := c.send(ctx, http.MethodPost, "/v"+c.version+"/build", q, buildContext, "application/x-tar")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var msg struct {
+			Error string `json:"error"`
+		}
+		if err := dec.Decode(&msg); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("build %s: %w", tag, err)
+		}
+		if msg.Error != "" {
+			return fmt.Errorf("build %s: %s", tag, msg.Error)
+		}
+	}
+}
+
+// RemoveImage removes an image; force removes it even if tagged elsewhere.
+func (c *Client) RemoveImage(ctx context.Context, ref string, force bool) error {
+	return c.do(ctx, http.MethodDelete, "/images/"+ref, url.Values{"force": {strconv.FormatBool(force)}}, nil, nil)
+}
+
 // ImageExists reports whether the image is present locally.
 func (c *Client) ImageExists(ctx context.Context, ref string) (bool, error) {
 	err := c.do(ctx, http.MethodGet, "/images/"+ref+"/json", nil, nil, nil)

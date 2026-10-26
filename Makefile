@@ -20,7 +20,7 @@ race:
 
 # Integration tests of the docker backend against the local Docker daemon.
 test-docker:
-	go test -tags docker -count=1 -run Integration ./internal/backend/docker/
+	go test -tags docker -count=1 -run Integration ./internal/backend/docker/ ./internal/server/
 
 lint:
 	golangci-lint run $(PKG)
