@@ -74,6 +74,12 @@ func TestPingReportsHosts(t *testing.T) {
 	}
 	waitHosts(t, st, flaps.HostStatusUnreachable, flaps.HostStatusOK)
 
+	// m1's container exits while the daemon "is down", with no event.
+	fd.mu.Lock()
+	c := fd.find("mf-demo-m1")
+	c.State.Running, c.State.Status = false, "exited"
+	fd.mu.Unlock()
+
 	fd.failPing(0)
 	if _, err := st.SetVolumeHostStatus("demo", "vol_1", store.Injected, flaps.HostStatusUnknown); err != nil {
 		t.Fatal(err)
@@ -81,6 +87,10 @@ func TestPingReportsHosts(t *testing.T) {
 	waitHosts(t, st, flaps.HostStatusOK, flaps.HostStatusUnknown)
 	if m, _ := st.GetMachine("demo", "m2"); m.HostStatus != flaps.HostStatusOK {
 		t.Fatalf("m2 once the daemon answers: %q, want ok", m.HostStatus)
+	}
+	// Back, the backend checks the started machines again.
+	if m := waitState(t, st, "m1", flaps.StateStopped); m.Events[0].Type != flaps.EventExit {
+		t.Fatalf("m1 events = %+v, want an exit first", m.Events)
 	}
 }
 

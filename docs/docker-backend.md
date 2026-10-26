@@ -167,7 +167,8 @@ The daemon is every machine's and volume's host, and mudflaps derives
 - it pings the daemon (`/_ping`) every `MUDFLAPS_DOCKER_PING_INTERVAL`; after
   `MUDFLAPS_DOCKER_PING_FAILURES` failures in a row every machine and volume
   — including any created meanwhile — is `unreachable`, and `ok` again at the
-  first ping that answers;
+  first ping that answers. mudflaps then checks every `started` machine's
+  container again, since exits during the outage sent it no event;
 - when inspecting one machine's container or one volume fails with anything
   but a 404, that machine or volume is `unknown`, until a later inspect —
   each ping retries — succeeds. A 404 says the container or volume is gone,

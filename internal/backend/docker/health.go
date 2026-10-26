@@ -20,7 +20,8 @@ const (
 // store as observed host_status:
 //
 //   - every host: unreachable once PingFailures pings in a row fail, ok again
-//     at the first that answers;
+//     at the first that answers — when every started machine is checked
+//     again, since the exits of that time never reached the event watcher;
 //   - one machine or volume: unknown when inspecting it fails with anything
 //     but a 404 (the daemon answered, and the container or volume is gone),
 //     ok again once an inspect succeeds. While the daemon answers, each ping
@@ -55,7 +56,9 @@ func (b *Backend) pingLoop() {
 			cancel()
 			return
 		}
-		b.observePing(err)
+		if b.observePing(err) {
+			b.resync()
+		}
 		if err == nil {
 			b.recheck(ctx)
 		}
@@ -64,8 +67,8 @@ func (b *Backend) pingLoop() {
 }
 
 // observePing counts a ping and reports every host unreachable, or ok again,
-// when that changes.
-func (b *Backend) observePing(err error) {
+// when that changes. It reports whether the daemon is back.
+func (b *Backend) observePing(err error) (back bool) {
 	h := &b.health
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -75,14 +78,35 @@ func (b *Backend) observePing(err error) {
 			h.down = false
 			b.store.SetAllHostsStatus(flaps.HostStatusOK)
 			b.log.Info("docker daemon answers again: hosts are ok")
+			return true
 		}
-		return
+		return false
 	}
 	h.failures++
 	if !h.down && h.failures >= b.cfg.PingFailures {
 		h.down = true
 		b.store.SetAllHostsStatus(flaps.HostStatusUnreachable)
 		b.log.Warn("docker daemon does not answer: hosts are unreachable", "failures", h.failures, "err", err)
+	}
+	return false
+}
+
+// resync checks every started machine's container again, on its queue.
+func (b *Backend) resync() {
+	for _, app := range b.store.ListApps() {
+		machines, err := b.store.ListMachines(app.Name)
+		if err != nil {
+			continue
+		}
+		for _, m := range machines {
+			if m.State != flaps.StateStarted {
+				continue
+			}
+			name, id := app.Name, m.ID
+			b.enqueue(name, id, "exit", func(ctx context.Context) error {
+				return b.checkExit(ctx, name, id)
+			})
+		}
 	}
 }
 

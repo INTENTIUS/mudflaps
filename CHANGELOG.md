@@ -100,9 +100,10 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The docker backend derives `host_status` from the daemon: it pings it every
   `MUDFLAPS_DOCKER_PING_INTERVAL` (5 s) and, after
   `MUDFLAPS_DOCKER_PING_FAILURES` (3) failures in a row, reports every machine
-  and volume `unreachable`, then `ok` when it answers again; a machine or
-  volume whose inspect fails with anything but a 404 is `unknown` until an
-  inspect succeeds. An injected status still wins.
+  and volume `unreachable`, then `ok` when it answers again (and checks the
+  started machines' containers, whose exits sent no event meanwhile); a
+  machine or volume whose inspect fails with anything but a 404 is `unknown`
+  until an inspect succeeds. An injected status still wins.
 - Docker volume snapshots hold the volume's data: a snapshot copies its files
   (through a helper container, also while a machine runs on it) into
   `<data dir>/<namespace>/snapshots/`, with the real `size` and `sha256:`
