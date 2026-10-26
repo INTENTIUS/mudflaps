@@ -18,6 +18,7 @@ import (
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/machine"
+	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -338,5 +339,18 @@ func TestOpenDockerNeedsADaemon(t *testing.T) {
 	}
 	if !slices.Contains(BackendNames(), backend.Docker) {
 		t.Fatalf("BackendNames() = %v, want docker listed", BackendNames())
+	}
+}
+
+// TestProxyNeedsAMachineBackend: the memory backend runs nothing the proxy
+// could forward to, so asking for the proxy with it fails at startup.
+func TestProxyNeedsAMachineBackend(t *testing.T) {
+	_, err := Open(Options{Proxy: proxy.Config{Addr: "127.0.0.1:0"}})
+	if err == nil || !strings.Contains(err.Error(), "proxy") {
+		t.Fatalf("Open(memory, proxy) = %v, want a proxy error", err)
+	}
+	s, err := Open(Options{})
+	if err != nil || s.Proxy() != nil {
+		t.Fatalf("Open without a proxy address: proxy %v, err %v; want none", s.Proxy(), err)
 	}
 }

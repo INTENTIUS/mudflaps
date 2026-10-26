@@ -978,6 +978,19 @@ func (s *Store) ListCertificates(app string) ([]flaps.CertificateDetailResponse,
 	return out, nil
 }
 
+// AppForHostname returns the app that has a certificate for hostname, as Fly's
+// proxy routes a custom domain to the app holding its certificate.
+func (s *Store) AppForHostname(hostname string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for name, e := range s.apps {
+		if _, ok := e.certs[hostname]; ok {
+			return name, true
+		}
+	}
+	return "", false
+}
+
 // DeleteCertificate removes a certificate by hostname.
 func (s *Store) DeleteCertificate(app, hostname string) error {
 	s.mu.Lock()

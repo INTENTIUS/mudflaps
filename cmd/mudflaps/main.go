@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/backend/docker"
+	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/server"
 )
 
@@ -54,6 +56,10 @@ func run() error {
 		"docker backend: remove all of the namespace's resources when mudflaps stops")
 	dockerSelf := flag.String("docker-self", os.Getenv("MUDFLAPS_DOCKER_SELF"),
 		"docker backend: the container mudflaps runs in (ID or name); detected when empty")
+	proxyAddr := flag.String("proxy-addr", os.Getenv("MUDFLAPS_PROXY_ADDR"),
+		"Fly Proxy: address to listen on (host:port); off when empty")
+	proxyDomain := flag.String("proxy-domain", envOr("MUDFLAPS_PROXY_DOMAIN", proxy.DefaultDomain),
+		"Fly Proxy: app <name> answers on <name>.<domain>")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -79,6 +85,7 @@ func run() error {
 			CleanOnExit: *dockerCleanOnExit,
 			Self:        *dockerSelf,
 		},
+		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain},
 	})
 	if err != nil {
 		return err
@@ -99,6 +106,24 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+
+	proxyDone := make(chan struct{})
+	close(proxyDone)
+	if p := srv.Proxy(); p != nil {
+		ln, err := net.Listen("tcp", *proxyAddr)
+		if err != nil {
+			_ = srv.Close()
+			return fmt.Errorf("proxy: %w", err)
+		}
+		logger.Info("fly proxy listening", "addr", *proxyAddr, "domain", p.Domain())
+		proxyDone = make(chan struct{})
+		go func() {
+			defer close(proxyDone)
+			if err := p.Serve(baseCtx, ln); err != nil {
+				logger.Error("fly proxy stopped", "err", err)
+			}
+		}()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -128,6 +153,7 @@ func run() error {
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		return err
 	}
+	<-proxyDone
 	if err := srv.Close(); err != nil {
 		return err
 	}

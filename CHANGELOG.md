@@ -71,6 +71,14 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   network). When mudflaps runs in a container — `MUDFLAPS_DOCKER_SELF`, or
   detected from `/proc/self/mountinfo` — it joins every app's network as the
   app is created and leaves it before the network is removed.
+- mudflaps' Fly Proxy (`MUDFLAPS_PROXY_ADDR`, off when empty): routes HTTP by
+  the `Host` header — `<app>.<MUDFLAPS_PROXY_DOMAIN>` (default `localhost`) or
+  any hostname with a certificate on an app — to the app's started machines,
+  round-robin, on the internal port of their HTTP service. It streams
+  (server-sent events, large uploads, WebSocket and other upgrades), sets
+  Fly's request headers (`Fly-Client-IP`, `X-Forwarded-For`/`-Proto`/`-Port`/
+  `-SSL`, `Fly-Forwarded-Port`, `Fly-Region`, `Via`), and closes connections
+  idle for 60 s. It needs a backend that runs machines (docker).
 
 ### Changed
 

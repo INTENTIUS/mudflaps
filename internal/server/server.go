@@ -23,6 +23,7 @@ import (
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/lease"
 	"github.com/intentius/mudflaps/internal/machine"
+	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -110,6 +111,9 @@ type Options struct {
 	// memory backend, Docker only to the docker backend.
 	Backend string
 	Docker  docker.Config
+	// Proxy turns on mudflaps' Fly Proxy when Proxy.Addr is set; it needs a
+	// backend that runs machines (docker).
+	Proxy proxy.Config
 }
 
 // Server holds the mudflaps state and serves the API.
@@ -121,6 +125,7 @@ type Server struct {
 	leases      *lease.Manager
 	backend     backend.Backend
 	backendName string
+	proxy       *proxy.Proxy
 	leaseTTL    time.Duration
 	mux         *http.ServeMux
 }
@@ -154,8 +159,21 @@ func Open(opts Options) (*Server, error) {
 	default:
 		return nil, fmt.Errorf("unknown backend %q (available: %s)", opts.Backend, strings.Join(backendNames, ", "))
 	}
-	return newServer(opts, st, be), nil
+	s := newServer(opts, st, be)
+	if opts.Proxy.Addr != "" {
+		addr, ok := be.(backend.Addresser)
+		if !ok {
+			_ = s.Close()
+			return nil, fmt.Errorf("the proxy needs a backend that runs machines (such as %s); %s has nothing to forward to", backend.Docker, opts.Backend)
+		}
+		s.proxy = proxy.New(opts.Proxy, st, addr, opts.Logger)
+	}
+	return s, nil
 }
+
+// Proxy returns mudflaps' Fly Proxy, or nil when it is off. The caller serves
+// it (Proxy.Serve) on Options.Proxy.Addr.
+func (s *Server) Proxy() *proxy.Proxy { return s.proxy }
 
 // New is Open for options known to be valid, such as in tests: it panics if
 // Open fails.
