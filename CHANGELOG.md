@@ -18,6 +18,11 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `POST /v1/apps` takes the spec's body: `name` (with `app_name` still accepted
+  as an alias), `network` (kept on the app, `default` when omitted) and
+  `enable_subdomains` (accepted, not modeled). An `idempotency_key` makes a
+  retry return the app the first request created — also when the retry omits
+  the name — and rejects the same key with another name with `422`.
 - `services[].autostop` answers like real Fly: `"off"` and `"stop"` read back
   as the legacy booleans `false` and `true`, as the Machines API still does for
   older clients; `"suspend"` and booleans read back unchanged.

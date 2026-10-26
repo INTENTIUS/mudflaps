@@ -13,7 +13,7 @@ rather than a misleading success.
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/v1/apps` | List apps. |
-| POST | `/v1/apps` | Create an app. |
+| POST | `/v1/apps` | Create an app (`name` or `app_name`, `network`, `idempotency_key`). |
 | GET | `/v1/apps/{app}` | Get an app. |
 | DELETE | `/v1/apps/{app}` | Delete an app and its machines. |
 | POST | `/v1/apps/{app}/machines` | Create a machine; starts the lifecycle (`skip_launch` rests at `created`). |

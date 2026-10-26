@@ -19,12 +19,17 @@ var (
 	ErrSecretNotFound  = errors.New("secret not found")
 	ErrIPNotFound      = errors.New("ip assignment not found")
 	ErrCertNotFound    = errors.New("certificate not found")
+	// ErrIdempotencyMismatch means an idempotency key already created an app
+	// with a different name.
+	ErrIdempotencyMismatch = errors.New("idempotency key was used to create a different app")
 )
 
 // Store holds apps and their machines.
 type Store struct {
 	mu   sync.RWMutex
 	apps map[string]*appEntry
+	// idempotency maps an app-create idempotency key to the app it created.
+	idempotency map[string]*appEntry
 }
 
 type appEntry struct {
@@ -39,20 +44,36 @@ type appEntry struct {
 
 // New returns an empty store.
 func New() *Store {
-	return &Store{apps: make(map[string]*appEntry)}
+	return &Store{apps: make(map[string]*appEntry), idempotency: make(map[string]*appEntry)}
 }
 
 // CreateApp records a new app. It returns ErrAppExists if the name is taken.
 func (s *Store) CreateApp(app flaps.App) (flaps.App, error) {
+	created, _, err := s.CreateAppIdempotent(app, "")
+	return created, err
+}
+
+// CreateAppIdempotent is CreateApp with an optional idempotency key. When the
+// key already created an app that still exists, it returns that app with
+// created false instead of failing on the name, provided app.Name is that
+// app's name; a different name returns ErrIdempotencyMismatch. An empty key
+// behaves like CreateApp.
+func (s *Store) CreateAppIdempotent(app flaps.App, key string) (_ flaps.App, created bool, _ error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if e := s.idempotentApp(key); e != nil {
+		if app.Name != e.app.Name {
+			return flaps.App{}, false, ErrIdempotencyMismatch
+		}
+		return e.app, false, nil
+	}
 	if _, ok := s.apps[app.Name]; ok {
-		return flaps.App{}, ErrAppExists
+		return flaps.App{}, false, ErrAppExists
 	}
 	if app.Status == "" {
 		app.Status = "deployed"
 	}
-	s.apps[app.Name] = &appEntry{
+	e := &appEntry{
 		app:      app,
 		machines: make(map[string]*flaps.Machine),
 		volumes:  make(map[string]*flaps.Volume),
@@ -60,7 +81,36 @@ func (s *Store) CreateApp(app flaps.App) (flaps.App, error) {
 		ips:      make(map[string]*flaps.IPAssignment),
 		certs:    make(map[string]*flaps.CertificateDetailResponse),
 	}
-	return app, nil
+	s.apps[app.Name] = e
+	if key != "" {
+		s.idempotency[key] = e
+	}
+	return app, true, nil
+}
+
+// AppByIdempotencyKey returns the app an idempotency key created, or
+// ErrAppNotFound if the key is unknown or its app has since been deleted.
+func (s *Store) AppByIdempotencyKey(key string) (flaps.App, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	e := s.idempotentApp(key)
+	if e == nil {
+		return flaps.App{}, ErrAppNotFound
+	}
+	return e.app, nil
+}
+
+// idempotentApp returns the live app key created, or nil; callers must hold
+// s.mu. An app deleted (and perhaps recreated under the same name) no longer
+// answers for the key.
+func (s *Store) idempotentApp(key string) *appEntry {
+	if key == "" {
+		return nil
+	}
+	if e, ok := s.idempotency[key]; ok && s.apps[e.app.Name] == e {
+		return e
+	}
+	return nil
 }
 
 // GetApp returns the named app.
@@ -85,14 +135,21 @@ func (s *Store) ListApps() []flaps.App {
 	return out
 }
 
-// DeleteApp removes an app and all of its machines.
+// DeleteApp removes an app and all of its machines, and forgets the
+// idempotency key that created it.
 func (s *Store) DeleteApp(name string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if _, ok := s.apps[name]; !ok {
+	e, ok := s.apps[name]
+	if !ok {
 		return ErrAppNotFound
 	}
 	delete(s.apps, name)
+	for key, keyed := range s.idempotency {
+		if keyed == e {
+			delete(s.idempotency, key)
+		}
+	}
 	return nil
 }
 

@@ -205,12 +205,24 @@ type App struct {
 	Name         string `json:"name"`
 	Organization string `json:"organization,omitempty"`
 	Status       string `json:"status,omitempty"`
+	Network      string `json:"network,omitempty"`
 }
 
-// CreateAppRequest is the body of POST /v1/apps.
+// CreateAppRequest is the body of POST /v1/apps. Name is the spec's field;
+// AppName is the older spelling, still accepted.
 type CreateAppRequest struct {
-	AppName string `json:"app_name"`
+	Name    string `json:"name,omitempty"`
+	AppName string `json:"app_name,omitempty"`
 	OrgSlug string `json:"org_slug,omitempty"`
+	// Network names the organization's private network to attach the app to;
+	// empty or "default" selects the default network.
+	Network string `json:"network,omitempty"`
+	// EnableSubdomains requests a wildcard certificate on Fly. mudflaps
+	// accepts it without modeling the certificate.
+	EnableSubdomains bool `json:"enable_subdomains,omitempty"`
+	// IdempotencyKey makes a retried create return the app the first request
+	// created instead of failing on its own name.
+	IdempotencyKey string `json:"idempotency_key,omitempty"`
 }
 
 // ListAppsResponse is the body of GET /v1/apps.

@@ -259,26 +259,53 @@ func (s *Server) listApps(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, flaps.ListAppsResponse{Apps: s.store.ListApps()})
 }
 
+// createApp handles POST /v1/apps. The name comes from `name` (or the older
+// `app_name`); an idempotency_key makes a retry return the app the first
+// request created, even without a name.
 func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 	var req flaps.CreateAppRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.AppName == "" {
-		s.writeError(w, http.StatusBadRequest, "app_name is required")
+	name := req.Name
+	if name == "" {
+		name = req.AppName
+	} else if req.AppName != "" && req.AppName != name {
+		s.writeError(w, http.StatusBadRequest, "name and app_name differ")
 		return
 	}
 	if req.OrgSlug == "" {
 		s.writeError(w, http.StatusBadRequest, "authorization: request doesn't contain org_slug")
 		return
 	}
-	app, err := s.store.CreateApp(flaps.App{Name: req.AppName, Organization: req.OrgSlug})
-	if errors.Is(err, store.ErrAppExists) {
-		s.writeError(w, http.StatusConflict, "app already exists")
+	if name == "" {
+		// Only a retry may leave the name out: it gets the app its key created.
+		app, err := s.store.AppByIdempotencyKey(req.IdempotencyKey)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		writeJSON(w, http.StatusCreated, app)
 		return
 	}
-	if err != nil {
+	network := req.Network
+	if network == "" {
+		network = "default"
+	}
+	app, created, err := s.store.CreateAppIdempotent(flaps.App{Name: name, Organization: req.OrgSlug, Network: network}, req.IdempotencyKey)
+	switch {
+	case errors.Is(err, store.ErrIdempotencyMismatch):
+		s.writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	case errors.Is(err, store.ErrAppExists):
+		s.writeError(w, http.StatusConflict, "app already exists")
+		return
+	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	case !created:
+		// A retry of a create that already happened: the same app again.
+		writeJSON(w, http.StatusCreated, app)
 		return
 	}
 	if err := s.backend.CreateApp(r.Context(), app); err != nil {

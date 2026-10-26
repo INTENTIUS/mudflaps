@@ -119,6 +119,18 @@ synchronously, so the update response already carries the new identity (only the
 boot to `started` is async). The prior version is marked `replaced`, and mudflaps
 keeps the instance-ID history internally.
 
+## Apps
+
+`POST /v1/apps` takes the spec's body: `name` (the older `app_name` is still
+accepted), `org_slug`, `network` and `enable_subdomains`. The network is kept
+on the app (`default` when omitted); `enable_subdomains` is accepted but no
+wildcard certificate is modeled.
+
+An `idempotency_key` makes a retry safe: a second create with the same key and
+the same name, or with no name at all, answers `201` with the app the first
+request created. The same key with a different name is rejected (`422`).
+Once that app is deleted the key no longer answers for it.
+
 ## What mudflaps does not do
 
 mudflaps is an API emulator, not a virtualization platform. It does not:
