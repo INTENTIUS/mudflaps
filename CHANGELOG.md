@@ -116,6 +116,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   server of the same Compose project, say — to every app's network as it is
   created, with an optional alias, so the machines reach them by name. They
   are detached before the network is removed.
+- Docker backend: `-docker-labels` (`MUDFLAPS_DOCKER_LABELS`, `key=value,…`)
+  puts labels of your own on every container, network and volume mudflaps
+  creates, next to its `mudflaps.*` ones (whose keys it refuses).
 
 ### Changed
 

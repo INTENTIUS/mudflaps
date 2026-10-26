@@ -1,8 +1,10 @@
 package docker
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -45,6 +47,8 @@ func TestOpenValidatesAndConnects(t *testing.T) {
 		func(c *Config) { c.Platform = "amd64" },
 		func(c *Config) { c.Host = "ftp://nope" },
 		func(c *Config) { c.Host = "tcp://127.0.0.1:1" }, // nobody listens
+		func(c *Config) { c.Labels = map[string]string{LabelNamespace: "other"} },
+		func(c *Config) { c.Labels = map[string]string{"": "x"} },
 	} {
 		cfg := testConfig(fd)
 		mutate(&cfg)
@@ -231,6 +235,71 @@ func TestRemovalInProgressIsWaitedFor(t *testing.T) {
 	}
 	if left, _ := cl.ListNetworks(ctx, []string{LabelApp + "=demo"}); len(left) != 0 {
 		t.Fatalf("DestroyApp left networks: %+v", left)
+	}
+}
+
+// TestExtraLabels: the configured labels go on every resource mudflaps
+// creates — networks, volumes, machines' containers and helpers — next to its
+// own.
+func TestExtraLabels(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	cfg := testConfig(fd)
+	cfg.Labels = map[string]string{"example.env": "s", "team": ""}
+	st := store.New()
+	if _, err := st.CreateApp(flaps.App{Name: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(t.Context(), cfg, st, nil, nil)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	ctx := t.Context()
+	if err := b.CreateApp(ctx, flaps.App{Name: "demo"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.CreateVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}); err != nil {
+		t.Fatal(err)
+	}
+	newMachine(t, st, "m1", `{"image": "app:1", "mounts": [{"volume": "vol_1", "path": "/data"}]}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateStarted)
+	if _, _, err := b.SnapshotVolume(ctx, "demo", flaps.Volume{ID: "vol_1"}, "snap1", b.clk.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("SnapshotVolume: %v", err)
+	}
+
+	want := []string{"example.env=s", "team=", LabelNamespace + "=test", LabelApp + "=demo"}
+	cl := fd.client()
+	if nets, _ := cl.ListNetworks(ctx, want); len(nets) != 1 {
+		t.Fatalf("networks with the labels: %+v", nets)
+	}
+	if vols, _ := cl.ListVolumes(ctx, want); len(vols) != 1 {
+		t.Fatalf("volumes with the labels: %+v", vols)
+	}
+	if cs, _ := cl.ListContainers(ctx, append(want, LabelMachine+"=m1")); len(cs) != 1 {
+		t.Fatalf("machine containers with the labels: %+v", cs)
+	}
+	fd.mu.Lock()
+	helpers := slices.Clone(fd.helpers)
+	fd.mu.Unlock()
+	if len(helpers) != 1 || helpers[0].Labels["example.env"] != "s" || helpers[0].Labels[LabelHelper] == "" {
+		t.Fatalf("helper labels: %+v", helpers)
+	}
+}
+
+func TestParseLabels(t *testing.T) {
+	got, err := ParseLabels(" example.env=s, team= ,,a=b=c")
+	if err != nil || !maps.Equal(got, map[string]string{"example.env": "s", "team": "", "a": "b=c"}) {
+		t.Fatalf("ParseLabels = %v, %v", got, err)
+	}
+	if got, err := ParseLabels(""); err != nil || got != nil {
+		t.Fatalf("empty = %v, %v; want none", got, err)
+	}
+	for _, bad := range []string{"novalue", "=x"} {
+		if _, err := ParseLabels(bad); err == nil {
+			t.Errorf("ParseLabels(%q) accepted", bad)
+		}
 	}
 }
 

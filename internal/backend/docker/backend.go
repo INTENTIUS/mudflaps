@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -70,6 +71,10 @@ type Config struct {
 	// it is created, so the app's machines reach them by name or alias. They
 	// leave it before it is removed.
 	SharedContainers []SharedContainer
+	// Labels are put on every container, network and volume mudflaps
+	// creates, next to its own; the mudflaps.* keys are reserved. mudflaps
+	// still lists and removes resources by namespace only.
+	Labels map[string]string
 }
 
 // SharedContainer is a container that joins every app's network: Name is its
@@ -77,6 +82,27 @@ type Config struct {
 type SharedContainer struct {
 	Name  string
 	Alias string
+}
+
+// ParseLabels parses MUDFLAPS_DOCKER_LABELS: "key=value,…" (empty: none). A
+// value cannot hold a comma.
+func ParseLabels(s string) (map[string]string, error) {
+	var out map[string]string
+	for item := range strings.SplitSeq(s, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		k, v, ok := strings.Cut(item, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("docker label %q: want key=value", item)
+		}
+		if out == nil {
+			out = map[string]string{}
+		}
+		out[strings.TrimSpace(k)] = v
+	}
+	return out, nil
 }
 
 // ParseSharedContainers parses MUDFLAPS_DOCKER_SHARED_CONTAINERS:
@@ -125,6 +151,11 @@ func (c Config) validate() error {
 	}
 	if _, _, ok := strings.Cut(c.Platform, "/"); !ok {
 		return fmt.Errorf("docker platform %q: want os/arch, such as linux/amd64", c.Platform)
+	}
+	for k := range c.Labels {
+		if k == "" || strings.HasPrefix(k, "mudflaps.") {
+			return fmt.Errorf("docker label %q: want a key outside mudflaps.*, which mudflaps sets itself", k)
+		}
 	}
 	return nil
 }
@@ -266,9 +297,14 @@ func (b *Backend) containerName(app, machineID string) string {
 
 func (b *Backend) volumeName(app, volumeID string) string { return b.cfg.Prefix + app + "-" + volumeID }
 
-// labels returns the namespace label plus the given key/value pairs.
+// labels returns the configured labels, the namespace label and the given
+// key/value pairs.
 func (b *Backend) labels(kv ...string) map[string]string {
-	l := map[string]string{LabelNamespace: b.cfg.Namespace}
+	l := maps.Clone(b.cfg.Labels)
+	if l == nil {
+		l = map[string]string{}
+	}
+	l[LabelNamespace] = b.cfg.Namespace
 	for i := 0; i+1 < len(kv); i += 2 {
 		l[kv[i]] = kv[i+1]
 	}

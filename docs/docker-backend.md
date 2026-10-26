@@ -23,6 +23,7 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-ping-failures` | `MUDFLAPS_DOCKER_PING_FAILURES` | `3` | Failed pings in a row before every host is `unreachable`. |
 | `-docker-helper-image` | `MUDFLAPS_DOCKER_HELPER_IMAGE` | — | Image that copies a volume's data for [snapshots](#volume-snapshots) when no machine has run on the volume; never pulled. |
 | `-docker-shared-containers` | `MUDFLAPS_DOCKER_SHARED_CONTAINERS` | — | Containers that join every app's network, as `name[:alias],…` (see [Shared containers](#shared-containers)). |
+| `-docker-labels` | `MUDFLAPS_DOCKER_LABELS` | — | Extra labels on every container, network and volume mudflaps creates, as `key=value,…`. |
 | `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
 | `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
@@ -36,6 +37,11 @@ ever lists, changes or removes resources with that label: containers, networks
 and volumes of other tools, or of another mudflaps with another namespace, are
 never touched. To run several instances against one daemon, give each its own
 namespace **and** its own prefix (names must not collide either).
+
+`MUDFLAPS_DOCKER_LABELS` adds labels of your own to everything mudflaps creates
+— say, the label your other tooling cleans up by. The `mudflaps.*` keys are
+mudflaps' own and refused there; mudflaps itself still goes by the namespace
+label alone.
 
 The store lives in memory; the containers do not. At startup mudflaps looks for
 resources of its namespace left by an earlier run and, by default, **refuses to

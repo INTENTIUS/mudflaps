@@ -64,6 +64,8 @@ func run() error {
 		"docker backend: image (present on the daemon, never pulled) that copies a volume's data for snapshots when no machine has run on it")
 	dockerShared := flag.String("docker-shared-containers", os.Getenv("MUDFLAPS_DOCKER_SHARED_CONTAINERS"),
 		"docker backend: containers that join every app's network, as name[:alias],… (say, a mail server for the machines)")
+	dockerLabels := flag.String("docker-labels", os.Getenv("MUDFLAPS_DOCKER_LABELS"),
+		"docker backend: extra labels on every container, network and volume, as key=value,…")
 	dataDir := flag.String("data-dir", os.Getenv("MUDFLAPS_DATA_DIR"),
 		"docker backend: directory for mudflaps' files — /.fly/api sockets, snapshots (in a container: where MUDFLAPS_DATA_VOLUME is mounted)")
 	dataVolume := flag.String("data-volume", os.Getenv("MUDFLAPS_DATA_VOLUME"),
@@ -89,6 +91,10 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	labels, err := docker.ParseLabels(*dockerLabels)
+	if err != nil {
+		return err
+	}
 	srv, err := server.Open(server.Options{
 		Version: version,
 		Logger:  logger,
@@ -109,6 +115,7 @@ func run() error {
 			HelperImage:  *dockerHelperImage,
 
 			SharedContainers: shared,
+			Labels:           labels,
 		},
 		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle},
 	})
