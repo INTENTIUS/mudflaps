@@ -10,7 +10,8 @@ import (
 )
 
 // Certificates model the flaps API shape, not real ACME issuance: a new
-// certificate is "pending" and unconfigured (DNS isn't validated here).
+// certificate is "pending_validation" and unconfigured, with no certificate
+// issued (DNS isn't validated here).
 
 // listCertificates always pages, as flaps does (#71): ?limit= defaults to 25
 // and is capped at 500, ?cursor= takes the previous next_cursor, ?filter=
@@ -42,7 +43,8 @@ func (s *Server) listCertificates(w http.ResponseWriter, r *http.Request) {
 }
 
 // createAcmeCertificate handles POST .../certificates/acme: request an ACME
-// certificate for a hostname. It answers 201 with the pending certificate.
+// certificate for a hostname. It answers 201 with the pending certificate, as
+// Fly does: pending validation, unconfigured, no certificate issued yet.
 func (s *Server) createAcmeCertificate(w http.ResponseWriter, r *http.Request) {
 	app := r.PathValue("app")
 	if _, err := s.store.GetApp(app); errors.Is(err, store.ErrAppNotFound) {
@@ -61,7 +63,8 @@ func (s *Server) createAcmeCertificate(w http.ResponseWriter, r *http.Request) {
 		Hostname:      req.Hostname,
 		Configured:    false,
 		AcmeRequested: true,
-		Status:        "pending",
+		Status:        flaps.CertificatePendingValidation,
+		Certificates:  []flaps.CertificateDetail{},
 	}
 	created, err := s.store.SetCertificate(app, cert)
 	if err != nil {

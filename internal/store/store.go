@@ -959,9 +959,19 @@ func (s *Store) SetCertificate(app string, cert flaps.CertificateDetailResponse)
 	if !ok {
 		return flaps.CertificateDetailResponse{}, ErrAppNotFound
 	}
-	stored := cert
+	stored := cloneCertificate(cert)
 	e.certs[cert.Hostname] = &stored
-	return stored, nil
+	return cloneCertificate(stored), nil
+}
+
+// cloneCertificate deep-copies a certificate: its entries, and each entry's
+// issued list, are slices. An empty list stays empty, not nil.
+func cloneCertificate(c flaps.CertificateDetailResponse) flaps.CertificateDetailResponse {
+	c.Certificates = slices.Clone(c.Certificates)
+	for i := range c.Certificates {
+		c.Certificates[i].Issued = slices.Clone(c.Certificates[i].Issued)
+	}
+	return c
 }
 
 // GetCertificate returns a certificate by hostname.
@@ -976,7 +986,7 @@ func (s *Store) GetCertificate(app, hostname string) (flaps.CertificateDetailRes
 	if !ok {
 		return flaps.CertificateDetailResponse{}, ErrCertNotFound
 	}
-	return *c, nil
+	return cloneCertificate(*c), nil
 }
 
 // ListCertificates returns every certificate for an app, sorted by hostname.
@@ -989,7 +999,7 @@ func (s *Store) ListCertificates(app string) ([]flaps.CertificateDetailResponse,
 	}
 	out := make([]flaps.CertificateDetailResponse, 0, len(e.certs))
 	for _, c := range e.certs {
-		out = append(out, *c)
+		out = append(out, cloneCertificate(*c))
 	}
 	slices.SortFunc(out, func(a, b flaps.CertificateDetailResponse) int { return strings.Compare(a.Hostname, b.Hostname) })
 	return out, nil

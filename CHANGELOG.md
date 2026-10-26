@@ -227,6 +227,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   1.48 and, from that version on, joins app networks — for itself and the
   shared containers — with gateway priority `-1`. The Compose example in the
   docs also gives the project's network `gw_priority: 1`.
+- A new ACME certificate answered `status: "pending"` and no `certificates`
+  member. As on Fly, it is now `pending_validation`, with an empty
+  `certificates` list.
 
 ## [0.5.0] - 2026-07-16
 

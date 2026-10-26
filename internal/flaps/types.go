@@ -394,6 +394,13 @@ type ListCertificatesResponse struct {
 	TotalCount int `json:"total_count"`
 }
 
+// Certificate statuses, at the top of a certificate and on each of its
+// entries: an ACME certificate waits for its DNS to validate, then is active.
+const (
+	CertificatePendingValidation = "pending_validation"
+	CertificateActive            = "active"
+)
+
 // CertificateDetailResponse is the GET/POST .../certificates[/{hostname}]
 // response. mudflaps models the shape, not real ACME issuance.
 type CertificateDetailResponse struct {
@@ -401,6 +408,27 @@ type CertificateDetailResponse struct {
 	Configured    bool   `json:"configured"`
 	AcmeRequested bool   `json:"acme_requested"`
 	Status        string `json:"status"`
+	// Certificates are the certificates the hostname has: none while its
+	// ACME certificate is pending.
+	Certificates []CertificateDetail `json:"certificates"`
+}
+
+// CertificateDetail is one certificate of a hostname: Fly's own (source
+// "fly", from ACME) or one uploaded ("custom").
+type CertificateDetail struct {
+	Source    string           `json:"source"`
+	Status    string           `json:"status"`
+	CreatedAt string           `json:"created_at,omitempty"`
+	ExpiresAt string           `json:"expires_at,omitempty"`
+	Issuer    string           `json:"issuer,omitempty"`
+	Issued    []IssuedCertInfo `json:"issued"`
+}
+
+// IssuedCertInfo is one key type a certificate was issued with.
+type IssuedCertInfo struct {
+	Type                 string `json:"type"`
+	ExpiresAt            string `json:"expires_at"`
+	CertificateAuthority string `json:"certificate_authority,omitempty"`
 }
 
 // AppSecret is a secret's metadata. mudflaps is apply-only: it stores a digest,

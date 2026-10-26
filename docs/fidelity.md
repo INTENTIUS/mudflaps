@@ -323,11 +323,13 @@ Certificates are created where Fly creates them, `POST .../certificates/acme`
 with `{hostname}`, which answers `201` with a pending ACME certificate. A
 `POST` on the bare `.../certificates` collection answers `404`, as the real
 router does. mudflaps models the certificate's shape, not issuance: it stays
-`pending` and unconfigured, and the detail carries only `hostname`,
-`configured`, `acme_requested` and `status`. Requesting a hostname that already
-has a certificate replaces it rather than answering `422`. Custom certificates
-(`.../certificates/custom`) and the per-hostname `acme`, `custom` and `check`
-routes are not implemented.
+`pending_validation` (the status Fly gives a new ACME certificate) and
+unconfigured, with an empty `certificates` list, and the detail carries only
+`hostname`, `configured`, `acme_requested`, `status` and `certificates`
+(`validation`, `dns_requirements` and `dns_provider` are not modeled).
+Requesting a hostname that already has a certificate replaces it rather than
+answering `422`. Custom certificates (`.../certificates/custom`) and the
+per-hostname `acme`, `custom` and `check` routes are not implemented.
 
 ## Fly Proxy
 

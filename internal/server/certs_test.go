@@ -22,8 +22,12 @@ func TestAcmeCertificatePath(t *testing.T) {
 	}
 	var cert flaps.CertificateDetailResponse
 	h.mustJSON(body, &cert)
-	if cert.Hostname != "www.example.com" || !cert.AcmeRequested || cert.Status != "pending" {
+	if cert.Hostname != "www.example.com" || !cert.AcmeRequested || cert.Configured || cert.Status != flaps.CertificatePendingValidation {
 		t.Fatalf("acme certificate = %+v, want a pending ACME request", cert)
+	}
+	// As on Fly, the pending certificate lists its certificates, none yet.
+	if !strings.Contains(string(body), `"certificates":[]`) {
+		t.Fatalf("acme certificate = %s, want an empty certificates list", body)
 	}
 	var list flaps.ListCertificatesResponse
 	_, body = h.do(http.MethodGet, "/v1/apps/demo/certificates", nil, nil)
