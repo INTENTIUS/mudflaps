@@ -26,9 +26,13 @@ stateDiagram-v2
     suspending --> suspended
     suspended --> starting: POST start (resume)
     started --> replacing: POST update
+    stopped --> replacing: POST update
     replacing --> started: new instance_id
-    started --> destroying: DELETE
+    replacing --> stopped: new instance_id (skip_launch)
+    started --> destroying: DELETE ?force=true
     stopped --> destroying: DELETE
+    suspended --> destroying: DELETE
+    failed --> destroying: DELETE
     destroying --> [*]: reaped
 ```
 
@@ -41,9 +45,28 @@ The states the emulator actually enters fall into three groups:
 - Terminal: `destroyed` (a destroyed machine is reaped from the store), and
   `replaced` for a superseded version.
 
-A `skip_launch` create rests directly at `created` rather than booting. A
-destroyed machine is removed, so a subsequent operation returns `404` rather
-than resurrecting it.
+A `skip_launch` create rests directly at `created` rather than booting. An
+update with `skip_launch` records the new version without booting it: the
+machine is replaced and rests in `stopped`, or stays `created` if it never
+booted. A destroyed machine is removed, so a subsequent operation returns
+`404` rather than resurrecting it.
+
+A bare `DELETE` destroys only a machine at rest — `stopped`, `suspended` or
+`failed`, the states of the spec's list that mudflaps has (it has no `pending`
+or `archived`). Any other state, `created` and the transient states included,
+answers `412` with a `failed_precondition: …` message, as on Fly, unless the
+request carries `?force=true`; `?kill=true`, which fly-go sends, counts too.
+Destroying a machine that is already `destroying` succeeds without doing
+anything, as the spec describes; once reaped the machine is gone, so a further
+`DELETE` answers `404` where Fly, which keeps `destroyed` machines for a while,
+would succeed.
+
+A destroy answers `200 {}`, while the spec's response is `{"ok": true}`.
+mudflaps keeps `{}` on purpose: upstream's `TestResponseShapesMatchFlaps`
+asks for an empty object with no `ok` member. That assertion runs
+against a machine the test holds a lease on, so it sees the `409`, never a
+successful body; `TestDestroyBody` pins the `{}` of a real destroy. fly-go
+ignores the body either way.
 
 ## Deploy-failure injection
 
@@ -67,6 +90,58 @@ injected clock. Real flaps has no such magic image; the sentinel is the single
 injection point that lets an applier exercise its failure/cancel/rollback path
 offline.
 
+## Host status injection
+
+Machines and volumes carry `host_status`, the health of their host: `ok` from
+creation. A real host can become `unknown` or `unreachable` on its own; in
+mudflaps the condition is injected through its control routes:
+
+```sh
+curl -X PUT "$BASE/_mudflaps/apps/demo/machines/$MID/host_status" -d '{"host_status":"unreachable"}'
+curl -X PUT "$BASE/_mudflaps/apps/demo/volumes/$VOL/host_status" -d '{"host_status":"unknown"}'
+curl -X DELETE "$BASE/_mudflaps/apps/demo/machines/$MID/host_status"   # withdraw
+```
+
+A backend may also observe its hosts: the [docker backend](docker-backend.md)
+derives `host_status` from the Docker daemon, the memory backend never changes
+it. The store keeps the two sources apart, and an injected status — `ok`
+included — always wins over what the backend observes, until `DELETE`
+withdraws it and the backend's view shows again.
+
+While a machine's host is not `ok`, the machine answers its config as
+`incomplete_config` and leaves `config` out, as flaps does when it cannot read
+the full config from the host; setting `ok` again brings `config` back.
+
+Operations that need the host fail while it is not `ok`: on a machine, start,
+stop, restart, suspend, update, exec, signal, ps and a destroy without
+`force`; on a volume, extend, snapshot and delete. They answer `503` with an
+`unavailable: the machine's host is unreachable` message and change nothing.
+The spec documents no code for this; mudflaps follows the gRPC-style
+`unavailable` flaps uses in its messages. Reads (get, list, wait, metadata,
+versions, leases) and a destroy with `?force=true` still work. Creating a
+machine that mounts a volume on such a host is not refused yet.
+
+## Machine config
+
+A machine's `config` reads back as the client sent it. mudflaps models the
+members it acts on (`image`, `env`, `metadata`, `guest`, `services`, `ports`,
+`restart`, `mounts`); every other member — `files`, `init`, `stop_config`,
+`checks`, `services[].autostop`, `ports[].force_https`, and fields the API adds
+later — is kept verbatim on the object it belongs to and written back
+unchanged by create, get, list and update. An update replaces the whole config,
+as on Fly.
+
+Three details follow real Fly rather than the bytes sent:
+
+- Modelled fields carry fly-go's `omitempty`, so a zero value such as
+  `"max_retries": 0` is not echoed.
+- Member names of modelled fields match case-insensitively (`"Image"` fills
+  `image` and reads back as `image`).
+- `services[].autostop` answers like real Fly: `"off"` and `"stop"` come back
+  as the legacy booleans `false` and `true` (the OpenAPI spec keeps them for
+  backward compatibility), `"suspend"` stays a string, and a boolean sent by
+  an older client reads back unchanged.
+
 ## Leases and nonces
 
 A lease grants its holder exclusive rights to mutate a machine. The holder
@@ -80,6 +155,9 @@ header.
 - Leases carry a TTL and expire on the injected clock; after expiry the machine
   is unguarded again.
 - Refresh and release require the matching nonce.
+- `lease_ttl` on machine creation takes a lease on the new machine; the
+  create response carries its `nonce`, as the spec describes, and no other
+  response does.
 
 ## The wait endpoint
 
@@ -98,12 +176,216 @@ synchronously, so the update response already carries the new identity (only the
 boot to `started` is async). The prior version is marked `replaced`, and mudflaps
 keeps the instance-ID history internally.
 
+Every machine read carries `version`, the same value as `instance_id` (which
+the spec deprecates). An update whose `current_version` is no longer the
+machine's version is rejected with `409` and changes nothing, as the spec
+describes.
+
+## Health checks
+
+A machine reports `checks` derived from its config: one per entry of
+`config.checks`, by name, then one per check of each service, named
+`servicecheck-NN-<type>-<port>` (the `servicecheck-` prefix is what fly-go uses
+to tell service checks apart; the rest of the name is mudflaps' own). mudflaps
+runs no check: they are `passing` while the machine is `started` and `warning`
+— a check that has not run yet — in any other state; `critical` is never
+reported, and `output` is empty.
+
+## Machine events
+
+A machine reports its recent `events`, newest first and at most 20. The
+backend records one each time an operation settles: `launch`, `start`,
+`stop`, `restart`, `suspend` or `update`, with the resulting state as
+`status`, `flyd` as `source` and a millisecond `timestamp`; a backend that runs
+real workloads also records `exit` when a machine's process ends on its own.
+The intermediate states (`starting` during a create) and the requests
+themselves (Fly's `user`-sourced events) are not recorded, and events carry no
+`request` detail.
+
+## Apps
+
+`POST /v1/apps` takes the spec's body: `name` (the older `app_name` is still
+accepted), `org_slug`, `network` and `enable_subdomains`. The network is kept
+on the app (`default` when omitted); `enable_subdomains` is accepted but no
+wildcard certificate is modeled.
+
+An `idempotency_key` makes a retry safe: a second create with the same key and
+the same name, or with no name at all, answers `201` with the app the first
+request created. The same key with a different name is rejected (`422`).
+Once that app is deleted the key no longer answers for it.
+
+An app reads back with the spec's App shape: an opaque `id`, an
+`internal_numeric_id`, `organization` as an object (`slug`, `name`,
+`internal_numeric_id`; the name is the slug, since mudflaps knows no
+organization names), `status`, `network` and its `network_cidr` (one `/48` per
+organization and network, `fdaa:0:N::/48`), and `machine_count` and
+`volume_count` computed at read time. Each machine's `private_ip` is a distinct
+address inside its app's `network_cidr` (`fdaa:0:N:a7b::K`); nothing routes
+to it.
+
+The spec gives the create response as `{id, created_at}`; mudflaps answers with
+the whole App, which carries the `id` and is what fly-go decodes it into.
+`created_at` is not modeled.
+
+## Volumes
+
+A volume's `attached_machine_id` follows the `config.mounts` of the machines
+in its app: creating or updating a machine that mounts a free volume (by its
+`volume` id) attaches it, an update that drops the mount releases it, and the
+volume is released once the machine is destroyed and reaped. Creating or
+updating a machine so that it mounts a volume another machine holds answers
+`412` with a `failed_precondition: volume … is attached to machine …` message
+and changes nothing; the spec documents no code for this, so mudflaps uses the
+`failed_precondition` flaps gives a refused destroy. A mount that names no
+volume of the app is still ignored, where real Fly would reject it. Deleting a
+volume that is attached to a machine is refused the same way (`412`,
+`failed_precondition`) until the machine is destroyed and reaped.
+
+At creation `snapshot_retention` (days, default 5) and `auto_backup_enabled`
+(default `true`) are kept and always present on the wire, as in fly-go;
+`attached_alloc_id` is always `null`. Zones are `local-1`, `local-2`, …:
+`require_unique_zone` (default `true`) puts a volume in a zone no other volume
+of the app with the same name uses, `unique_zone_app_wide` in a zone no volume
+of the app uses, and `require_unique_zone: false` takes the first zone. Zones
+never run out, so the capacity errors real placement can hit are not modeled.
+Values are not range-checked.
+
+Snapshots: `POST .../volumes/{vol}/snapshots` takes one now (`200`, no body)
+and `GET` lists the volume's snapshots oldest first, each with
+`retention_days` from the volume's `snapshot_retention`. A snapshot expires
+that many days after it was taken, on the injected clock, and disappears from
+the list. `snapshot_id` at volume creation restores from a live snapshot of
+the app (also after its volume was deleted): the new volume is at least the
+snapshot's `volume_size`; an unknown or expired snapshot is a `404`. With the
+memory backend no data is modeled, so `size` is `0` and the digest is random;
+the [docker backend](docker-backend.md#volume-snapshots) copies the volume's
+files, reports their real `size` and digest, and restores them byte for byte.
+`volume_size` is taken to be in GB. `auto_backup_enabled` does not take daily
+snapshots.
+
+`PUT .../extend` with `{size_gb}` grows a volume and answers
+`{needs_restart, volume}`; a size that is not larger than the current one is a
+`400`. `needs_restart` is `true` when the volume is attached to a machine —
+mudflaps' choice, so a client exercises its restart path; real Fly decides it
+from the host.
+
+## Secrets
+
+Secrets are apply-only: reads return a digest, never the value
+(`show_secrets` is not modeled). The values themselves stay in memory, never
+on disk, so a backend that runs workloads can inject them into machines.
+`min_secrets_version` on a machine create or update must not be newer than the
+app's secrets version (`412` otherwise); `skip_secrets` runs the machine
+without them. Every change bumps the app's
+secrets version. `POST .../secrets/{name}` answers `201`. `POST .../secrets`
+takes `{"values": {name: value}}`, where a `null` value deletes that secret, and
+applies the whole batch atomically under a single new version; an invalid batch
+(no values, an empty name) changes nothing. Its answer lists every secret of the
+app after the change; the spec does not say whether real Fly lists all of them
+or only the ones the batch touched. The deprecated `Version` member the spec
+still shows next to `version` is not sent.
+
+## Lists and pagination
+
+Every list answers in a stable order: apps, secrets and certificates by name,
+machines and volumes by ID, IP assignments by address. Pagination follows the
+spec, with opaque cursors that survive inserts and deletes between pages:
+
+- `GET /v1/apps` requires `org_slug` (`400` without it) and lists that
+  organization's apps. With `?limit=` it pages, giving the next page's
+  `next_cursor` in the body; `total_apps` always counts every match. The
+  `app_role` filter is not modeled.
+- `GET .../certificates` always pages, as Fly does: `limit` defaults to 25 and
+  is capped at 500, `next_cursor` is absent on the last page, `total_count`
+  counts every page, and `filter` keeps hostnames that contain it.
+- `GET .../machines` and `GET .../volumes` answer everything at once unless
+  `?limit=` (1–1000) is given; the next page's cursor then comes in the
+  `fly-next-cursor` header. A cursor without a limit is a `400`.
+
+- `GET /v1/orgs/{org}/machines` answers the spec's object: `machines` as
+  overviews (`app_name`, `version`, and a `config` reduced to `image`, `guest`
+  and `metadata`), oldest `updated_at` first, with `next_cursor`,
+  `last_machine_id`, `last_updated_at` and an empty `error_regions`. `limit`
+  defaults to 1000 and is capped there; `updated_after` keeps later machines
+  unless a cursor is given.
+- `GET /v1/orgs/{org}/volumes` answers `volumes` (each with `app_name`) by ID,
+  with `next_cursor` and `last_volume_id`, paged the same way. mudflaps keeps
+  no `updated_at` on volumes, so `updated_after` and `last_updated_at` are not
+  modeled there.
+
+A malformed limit or cursor is a `400`. Cursors never expire (Fly's expire
+after 30 minutes). The machine lists' filters (`state`, `region`,
+`metadata.{key}`, `include_deleted`, `summary`) are not modeled.
+
+## Certificates
+
+Certificates are created where Fly creates them, `POST .../certificates/acme`
+with `{hostname}`, which answers `201` with a pending ACME certificate. A
+`POST` on the bare `.../certificates` collection answers `404`, as the real
+router does. mudflaps models the certificate's shape, not ACME: nothing
+validates DNS, so by default a certificate stays `pending_validation` (the
+status Fly gives a new ACME certificate) and unconfigured, with an empty
+`certificates` list.
+
+With `-certificate-issue-delay` or `MUDFLAPS_CERTIFICATE_ISSUE_DELAY` set to a
+duration, every ACME certificate is issued that long after it was requested
+(`0s`: at once, already in the `201`), with either backend. The status is
+worked out at each read from the time of the request, on mudflaps' clock, with
+no timer. An issued certificate reads as in Fly's documented example:
+`status: "active"`, `configured: true`, and one `certificates` entry with
+`source: "fly"`, `status: "active"`, `created_at` (when it was issued),
+`expires_at` 90 days later (Let's Encrypt's lifetime) and one `issued` key,
+`ecdsa` from `lets_encrypt`. In the list, `status`, `configured`,
+`acme_requested` and `has_fly_certificate` follow it. The spec does not list
+the statuses: `pending_validation` and `active`, like the single `ecdsa` key,
+come from Fly's API documentation.
+
+The detail carries only `hostname`, `configured`, `acme_requested`, `status`
+and `certificates` (`validation`, `dns_requirements` and `dns_provider` are not
+modeled); the list summary has no `dns_provider`, `acme_*_configured`,
+`ownership_txt_configured`, `has_custom_certificate`, `created_at` or
+`updated_at`. Requesting a hostname that already has a certificate answers
+`201` with it rather than `422`, and does not restart its issuance. Custom
+certificates (`.../certificates/custom`) and the per-hostname `acme`, `custom`
+and `check` routes are not implemented.
+
+## Fly Proxy
+
+With the docker backend, mudflaps' [proxy](proxy.md) routes HTTP by `Host`,
+autostarts and autostops machines, and sets Fly's request headers. It does not
+simulate TLS: `tls` handlers and `force_https` are ignored and everything is
+plain HTTP (`X-Forwarded-Proto: http`). TCP services, `concurrency` limits,
+`fly-replay` and the primary region are not modeled either; autostop stops a
+machine after a period without traffic rather than by the soft-limit rule, and
+`min_machines_running` counts the whole app. Fly stops a machine when the
+region's load would fit on one machine fewer, under their `soft_limit`; with
+a single machine that means no load at all, so for an app with one machine
+the two rules stop it alike. They differ when several machines share light
+traffic: Fly stops some of them, mudflaps only those with none. The proxy's error statuses are
+mudflaps' choice; its bodies start with Fly's proxy error codes (`PR04`,
+`PM03`, `PC01`, …).
+
+## Errors
+
+Every non-2xx answer is a JSON body `{"error": "<message>"}`, as on Fly. A
+`status` member appears only when the failure is classified with one of the
+spec's status words (`unknown`, `insufficient_capacity`,
+`volume_placement_capacity`, `name_taken`); it is never the HTTP code. Today
+mudflaps classifies one failure: creating an app whose name is taken answers
+`422` with `"status": "name_taken"` and the message `Name has already been
+taken`, which older clients match on.
+
+The spec documents only `200` and `400` for `/wait`; mudflaps answers a timeout
+with `408`, as the real service does in practice. Unknown apps, machines and
+other resources answer `404`, which the spec leaves implicit.
+
 ## What mudflaps does not do
 
 mudflaps is an API emulator, not a virtualization platform. It does not:
 
-- Run real microVMs or execute container images.
-- Pull, resolve, or validate images beyond storing the reference you send.
+- Run real microVMs. With the default `memory` backend it runs nothing at all
+  and stores the image reference you send; the
+  [docker backend](docker-backend.md) runs each machine as a container.
 - Provide real networking, private IPs that route, or service load balancing.
 - Enforce quotas, billing, regions, or authentication.
 - Persist across restarts; all state is in memory.

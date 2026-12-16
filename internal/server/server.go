@@ -1,12 +1,13 @@
-// Package server wires the store, lease manager, and lifecycle advancer behind
-// an net/http router that speaks the flaps wire protocol over the /v1 path
-// space. It uses Go 1.22+ method+pattern routing so it needs no third-party
-// router.
+// Package server wires the store, lease manager, and machine backend behind an
+// net/http router that speaks the flaps wire protocol over the /v1 path space.
+// It uses Go 1.22+ method+pattern routing so it needs no third-party router.
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -15,11 +16,14 @@ import (
 	"strings"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
+	"github.com/intentius/mudflaps/internal/backend/docker"
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/lease"
 	"github.com/intentius/mudflaps/internal/machine"
+	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -58,8 +62,12 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/volumes",
 	"GET /v1/apps/{app}/volumes/{vol}",
 	"PUT /v1/apps/{app}/volumes/{vol}",
+	"PUT /v1/apps/{app}/volumes/{vol}/extend",
+	"GET /v1/apps/{app}/volumes/{vol}/snapshots",
+	"POST /v1/apps/{app}/volumes/{vol}/snapshots",
 	"DELETE /v1/apps/{app}/volumes/{vol}",
 	"GET /v1/apps/{app}/secrets",
+	"POST /v1/apps/{app}/secrets",
 	"GET /v1/apps/{app}/secrets/{name}",
 	"POST /v1/apps/{app}/secrets/{name}",
 	"DELETE /v1/apps/{app}/secrets/{name}",
@@ -67,7 +75,7 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/ip_assignments",
 	"DELETE /v1/apps/{app}/ip_assignments/{ip}",
 	"GET /v1/apps/{app}/certificates",
-	"POST /v1/apps/{app}/certificates",
+	"POST /v1/apps/{app}/certificates/acme",
 	"GET /v1/apps/{app}/certificates/{hostname}",
 	"DELETE /v1/apps/{app}/certificates/{hostname}",
 	"POST /v1/apps/{app}/machines/{id}/signal",
@@ -76,6 +84,16 @@ var implementedPaths = []string{
 	"GET /v1/platform/regions",
 	"GET /v1/orgs/{org_slug}/machines",
 	"GET /v1/orgs/{org_slug}/volumes",
+}
+
+// controlPaths are mudflaps' own routes under /_mudflaps/: not part of the
+// Machines API, they inject conditions a client must handle.
+var controlPaths = []string{
+	"GET /_mudflaps/health",
+	"PUT /_mudflaps/apps/{app}/machines/{id}/host_status",
+	"DELETE /_mudflaps/apps/{app}/machines/{id}/host_status",
+	"PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status",
+	"DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status",
 }
 
 // unimplementedPaths is empty: every documented Machines endpoint mudflaps
@@ -90,22 +108,178 @@ type Options struct {
 	Logger   *slog.Logger
 	Delays   machine.Delays
 	LeaseTTL time.Duration
+	// Backend names what realizes machines, volumes and apps (see
+	// BackendNames); empty selects backend.Memory. Delays only applies to the
+	// memory backend, Docker only to the docker backend.
+	Backend string
+	Docker  docker.Config
+	// Proxy turns on mudflaps' Fly Proxy when Proxy.Addr is set; it needs a
+	// backend that runs machines (docker).
+	Proxy proxy.Config
+	// CertificateIssueDelay, when set, issues every ACME certificate that long
+	// after it was requested (zero: at once), as if its DNS had validated.
+	// Unset, certificates stay pending: nothing validates DNS here.
+	CertificateIssueDelay *time.Duration
 }
 
 // Server holds the mudflaps state and serves the API.
 type Server struct {
-	version  string
-	clk      clock.Clock
-	log      *slog.Logger
-	store    *store.Store
-	leases   *lease.Manager
-	advancer *machine.Advancer
-	leaseTTL time.Duration
-	mux      *http.ServeMux
+	version     string
+	clk         clock.Clock
+	log         *slog.Logger
+	store       *store.Store
+	leases      *lease.Manager
+	backend     backend.Backend
+	backendName string
+	proxy       *proxy.Proxy
+	leaseTTL    time.Duration
+	// certIssueDelay is Options.CertificateIssueDelay: nil never issues.
+	certIssueDelay *time.Duration
+	mux            *http.ServeMux
 }
 
-// New constructs a Server, filling in sensible defaults for any zero option.
+// backendNames lists the backends Open accepts, the default first.
+var backendNames = []string{backend.Memory, backend.Docker}
+
+// dockerOpenTimeout bounds connecting to the Docker daemon at startup.
+const dockerOpenTimeout = 15 * time.Second
+
+// BackendNames returns the names Options.Backend accepts, the default first.
+func BackendNames() []string { return slices.Clone(backendNames) }
+
+// Open constructs a Server, filling in sensible defaults for any zero option.
+// It fails if opts.Backend names no known backend.
+func Open(opts Options) (*Server, error) {
+	opts = withDefaults(opts)
+	if d := opts.CertificateIssueDelay; d != nil && *d < 0 {
+		return nil, fmt.Errorf("negative certificate issue delay %s", *d)
+	}
+	st := store.New()
+	var be backend.Backend
+	switch opts.Backend {
+	case backend.Memory:
+		be = machine.NewAdvancer(st, opts.Clock, opts.Delays, opts.Logger)
+	case backend.Docker:
+		ctx, cancel := context.WithTimeout(context.Background(), dockerOpenTimeout)
+		defer cancel()
+		d, err := docker.Open(ctx, opts.Docker, st, opts.Clock, opts.Logger)
+		if err != nil {
+			return nil, fmt.Errorf("docker backend: %w", err)
+		}
+		be = d
+	default:
+		return nil, fmt.Errorf("unknown backend %q (available: %s)", opts.Backend, strings.Join(backendNames, ", "))
+	}
+	s := newServer(opts, st, be)
+	if api, ok := be.(backend.APIServer); ok {
+		api.SetAPIHandler(s.Handler())
+	}
+	if opts.Proxy.Addr != "" {
+		addr, ok := be.(backend.Addresser)
+		if !ok {
+			_ = s.Close()
+			return nil, fmt.Errorf("the proxy needs a backend that runs machines (such as %s); %s has nothing to forward to", backend.Docker, opts.Backend)
+		}
+		s.proxy = proxy.New(opts.Proxy, st, addr, s, opts.Clock, opts.Logger)
+	}
+	return s, nil
+}
+
+// StartMachine starts a stopped (or created, or failed) machine, or resumes a
+// suspended one, for the proxy's autostart: what POST .../start does, without
+// the lease check. A machine already started or on its way is left alone; one
+// being stopped or destroyed cannot be started.
+func (s *Server) StartMachine(app, id string) error {
+	start := false
+	_, err := s.store.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		switch m.State {
+		case flaps.StateStarted, flaps.StateCreating, flaps.StateStarting, flaps.StateRestarting,
+			flaps.StateReplacing, flaps.StateUpdating:
+			return nil
+		case flaps.StateStopped, flaps.StateSuspended, flaps.StateCreated, flaps.StateFailed:
+			m.State, start = flaps.StateStarting, true
+			return nil
+		default:
+			return fmt.Errorf("machine %s is %s and cannot be started", m.ID, m.State)
+		}
+	})
+	if err != nil || !start {
+		return err
+	}
+	s.touch(app, id)
+	s.backend.Start(app, id)
+	return nil
+}
+
+// StopMachine stops a started machine, or suspends it, for the proxy's
+// autostop: what POST .../stop or .../suspend does, without the lease check.
+// A machine that is not started is left alone.
+func (s *Server) StopMachine(app, id string, suspend bool) error {
+	transient := flaps.StateStopping
+	if suspend {
+		transient = flaps.StateSuspending
+	}
+	stop := false
+	_, err := s.store.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if m.State != flaps.StateStarted {
+			return nil
+		}
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		m.State, stop = transient, true
+		return nil
+	})
+	if err != nil || !stop {
+		return err
+	}
+	s.touch(app, id)
+	if suspend {
+		s.backend.Suspend(app, id)
+	} else {
+		s.backend.Stop(app, id)
+	}
+	return nil
+}
+
+// Proxy returns mudflaps' Fly Proxy, or nil when it is off. The caller serves
+// it (Proxy.Serve) on Options.Proxy.Addr.
+func (s *Server) Proxy() *proxy.Proxy { return s.proxy }
+
+// New is Open for options known to be valid, such as in tests: it panics if
+// Open fails.
 func New(opts Options) *Server {
+	s, err := Open(opts)
+	if err != nil {
+		panic(err)
+	}
+	return s
+}
+
+// newServer assembles a Server around a store and the backend bound to it.
+// opts must already carry its defaults (see withDefaults).
+func newServer(opts Options, st *store.Store, be backend.Backend) *Server {
+	s := &Server{
+		version:     opts.Version,
+		clk:         opts.Clock,
+		log:         opts.Logger,
+		store:       st,
+		leases:      lease.New(opts.Clock),
+		backend:     be,
+		backendName: opts.Backend,
+		leaseTTL:    opts.LeaseTTL,
+
+		certIssueDelay: opts.CertificateIssueDelay,
+	}
+	s.routes()
+	return s
+}
+
+// withDefaults fills in a default for every zero option.
+func withDefaults(opts Options) Options {
 	if opts.Clock == nil {
 		opts.Clock = clock.Real()
 	}
@@ -121,18 +295,20 @@ func New(opts Options) *Server {
 	if opts.LeaseTTL <= 0 {
 		opts.LeaseTTL = lease.DefaultTTL
 	}
-	st := store.New()
-	s := &Server{
-		version:  opts.Version,
-		clk:      opts.Clock,
-		log:      opts.Logger,
-		store:    st,
-		leases:   lease.New(opts.Clock),
-		advancer: machine.NewAdvancer(st, opts.Clock, opts.Delays, opts.Logger),
-		leaseTTL: opts.LeaseTTL,
+	if opts.Backend == "" {
+		opts.Backend = backend.Memory
 	}
-	s.routes()
-	return s
+	return opts
+}
+
+// Close releases the backend: it stops its background work and waits for
+// operations in flight. What the backend created (containers, networks,
+// volumes) stays.
+func (s *Server) Close() error {
+	if c, ok := s.backend.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 // Handler returns the HTTP handler for the server.
@@ -175,9 +351,13 @@ func (s *Server) routes() {
 	mux.HandleFunc("POST /v1/apps/{app}/volumes", s.createVolume)
 	mux.HandleFunc("GET /v1/apps/{app}/volumes/{vol}", s.getVolume)
 	mux.HandleFunc("PUT /v1/apps/{app}/volumes/{vol}", s.updateVolume)
+	mux.HandleFunc("PUT /v1/apps/{app}/volumes/{vol}/extend", s.extendVolume)
+	mux.HandleFunc("GET /v1/apps/{app}/volumes/{vol}/snapshots", s.listVolumeSnapshots)
+	mux.HandleFunc("POST /v1/apps/{app}/volumes/{vol}/snapshots", s.createVolumeSnapshot)
 	mux.HandleFunc("DELETE /v1/apps/{app}/volumes/{vol}", s.deleteVolume)
 
 	mux.HandleFunc("GET /v1/apps/{app}/secrets", s.listSecrets)
+	mux.HandleFunc("POST /v1/apps/{app}/secrets", s.updateSecrets)
 	mux.HandleFunc("GET /v1/apps/{app}/secrets/{name}", s.getSecret)
 	mux.HandleFunc("POST /v1/apps/{app}/secrets/{name}", s.setSecret)
 	mux.HandleFunc("DELETE /v1/apps/{app}/secrets/{name}", s.deleteSecret)
@@ -187,7 +367,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("DELETE /v1/apps/{app}/ip_assignments/{ip}", s.deleteIP)
 
 	mux.HandleFunc("GET /v1/apps/{app}/certificates", s.listCertificates)
-	mux.HandleFunc("POST /v1/apps/{app}/certificates", s.createCertificate)
+	mux.HandleFunc("POST /v1/apps/{app}/certificates/acme", s.createAcmeCertificate)
+	// Real flaps has no POST on the bare collection and answers it with its
+	// router's 404 (not a 405), so a client posting there fails here too.
+	mux.HandleFunc("POST /v1/apps/{app}/certificates", http.NotFound)
 	mux.HandleFunc("GET /v1/apps/{app}/certificates/{hostname}", s.getCertificate)
 	mux.HandleFunc("DELETE /v1/apps/{app}/certificates/{hostname}", s.deleteCertificate)
 
@@ -197,6 +380,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /v1/platform/regions", s.platformRegions)
 
 	mux.HandleFunc("GET /_mudflaps/health", s.health)
+	mux.HandleFunc("PUT /_mudflaps/apps/{app}/machines/{id}/host_status", s.injectMachineHostStatus)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/machines/{id}/host_status", s.withdrawMachineHostStatus)
+	mux.HandleFunc("PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.injectVolumeHostStatus)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.withdrawVolumeHostStatus)
 
 	// Endpoints on the roadmap answer honestly with 501 so a client can tell
 	// "not built yet" from "wrong URL".
@@ -209,30 +396,87 @@ func (s *Server) routes() {
 
 // ---- apps ----
 
-func (s *Server) listApps(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, flaps.ListAppsResponse{Apps: s.store.ListApps()})
+// listApps handles GET /v1/apps?org_slug=: the org's apps, sorted by name, in
+// one response unless ?limit= asks for pages (next_cursor in the body).
+func (s *Server) listApps(w http.ResponseWriter, r *http.Request) {
+	org := r.URL.Query().Get("org_slug")
+	if org == "" {
+		s.writeError(w, http.StatusBadRequest, "org_slug is required")
+		return
+	}
+	p, err := parsePage(r, 0, 0, false, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
+	apps := []flaps.App{}
+	for _, app := range s.store.ListApps() {
+		if app.Organization.Slug == org {
+			apps = append(apps, app)
+		}
+	}
+	page, next := paginate(apps, func(a flaps.App) string { return a.Name }, p)
+	writeJSON(w, http.StatusOK, flaps.ListAppsResponse{Apps: page, NextCursor: next, TotalApps: len(apps)})
 }
 
+// createApp handles POST /v1/apps. The name comes from `name` (or the older
+// `app_name`); an idempotency_key makes a retry return the app the first
+// request created, even without a name.
 func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 	var req flaps.CreateAppRequest
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	if req.AppName == "" {
-		s.writeError(w, http.StatusBadRequest, "app_name is required")
+	name := req.Name
+	if name == "" {
+		name = req.AppName
+	} else if req.AppName != "" && req.AppName != name {
+		s.writeError(w, http.StatusBadRequest, "name and app_name differ")
 		return
 	}
 	if req.OrgSlug == "" {
 		s.writeError(w, http.StatusBadRequest, "authorization: request doesn't contain org_slug")
 		return
 	}
-	app, err := s.store.CreateApp(flaps.App{Name: req.AppName, Organization: req.OrgSlug})
-	if errors.Is(err, store.ErrAppExists) {
-		s.writeError(w, http.StatusConflict, "app already exists")
+	if name == "" {
+		// Only a retry may leave the name out: it gets the app its key created.
+		app, err := s.store.AppByIdempotencyKey(req.IdempotencyKey)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "name is required")
+			return
+		}
+		writeJSON(w, http.StatusCreated, app)
 		return
 	}
-	if err != nil {
+	network := req.Network
+	if network == "" {
+		network = "default"
+	}
+	app, created, err := s.store.CreateAppIdempotent(flaps.App{
+		Name:         name,
+		Organization: flaps.AppOrganizationInfo{Slug: req.OrgSlug},
+		Network:      network,
+	}, req.IdempotencyKey)
+	switch {
+	case errors.Is(err, store.ErrIdempotencyMismatch):
+		s.writeError(w, http.StatusUnprocessableEntity, err.Error())
+		return
+	case errors.Is(err, store.ErrAppExists):
+		// App names are global on Fly: a taken name is a validation failure
+		// classified as name_taken, with the message older clients match on.
+		s.writeErrorStatus(w, http.StatusUnprocessableEntity, flaps.ErrorStatusNameTaken, flaps.NameTakenMessage)
+		return
+	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	case !created:
+		// A retry of a create that already happened: the same app again.
+		writeJSON(w, http.StatusCreated, app)
+		return
+	}
+	if err := s.backend.CreateApp(r.Context(), app); err != nil {
+		_ = s.store.DeleteApp(app.Name)
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusCreated, app)
@@ -249,6 +493,16 @@ func (s *Server) getApp(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) deleteApp(w http.ResponseWriter, r *http.Request) {
 	app := r.PathValue("app")
+	if _, err := s.store.GetApp(app); errors.Is(err, store.ErrAppNotFound) {
+		s.writeError(w, http.StatusNotFound, "app not found")
+		return
+	}
+	// The backend releases what it holds for the app before the records go,
+	// so a failure leaves the app in place rather than orphaning resources.
+	if err := s.backend.DestroyApp(r.Context(), app); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
 	// Clear any leases held on this app's machines so they don't leak in the
 	// lease manager after the machines are dropped.
 	if machines, err := s.store.ListMachines(app); err == nil {
@@ -276,6 +530,9 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if s.rejectFutureSecrets(w, app, req.MinSecretsVersion) {
+		return
+	}
 	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
 	instance := id.Instance()
 	// A skip_launch machine is created but not booted, so it rests directly in
@@ -290,33 +547,61 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		State:      initialState,
 		Region:     defaultString(req.Region, "local"),
 		InstanceID: instance,
-		PrivateIP:  "fdaa:0:0:a7b:0:1::",
 		Config:     req.Config,
 		CreatedAt:  now,
 		UpdatedAt:  now,
 		Versions:   []flaps.MachineVersion{{InstanceID: instance, State: initialState}},
+		HostStatus: flaps.HostStatusOK,
+
+		MinSecretsVersion: req.MinSecretsVersion,
+		SkipSecrets:       req.SkipSecrets,
 	}
 	if m.Name == "" {
 		m.Name = "machine-" + m.ID
 	}
 	created, err := s.store.CreateMachine(app, m)
+	if s.handleVolumeHeld(w, err) {
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// lease_ttl takes a lease on the new machine; only this response carries
+	// its nonce.
+	if req.LeaseTTL > 0 {
+		l, err := s.leases.Acquire(leaseKey(app, created.ID), "mudflaps", "", time.Duration(req.LeaseTTL)*time.Second)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		created.LeaseNonce = l.Nonce
+	}
 	if !req.SkipLaunch {
-		s.advancer.Create(app, created.ID)
+		s.backend.Create(app, created.ID)
 	}
 	writeJSON(w, http.StatusOK, created)
 }
 
+// listMachines answers the app's machines sorted by ID, all at once unless
+// ?limit= (1–1000) asks for pages; the next page's cursor is then in the
+// fly-next-cursor header.
 func (s *Server) listMachines(w http.ResponseWriter, r *http.Request) {
+	p, err := parsePage(r, 0, 1000, false, true)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor: limit must be between 1 and 1000, and a cursor requires it")
+		return
+	}
 	machines, err := s.store.ListMachines(r.PathValue("app"))
 	if errors.Is(err, store.ErrAppNotFound) {
 		s.writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, machines)
+	page, next := paginate(machines, func(m flaps.Machine) string { return m.ID }, p)
+	if next != "" {
+		w.Header().Set(NextCursorHeader, next)
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) getMachine(w http.ResponseWriter, r *http.Request) {
@@ -341,7 +626,15 @@ func (s *Server) machineVersions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, versions)
 }
 
-// updateMachine applies a new config and churns the instance_id (version churn).
+// errVersionMismatch rejects an update whose current_version is no longer the
+// machine's version.
+var errVersionMismatch = errors.New("current_version does not match the machine's version")
+
+// updateMachine applies a new config and churns the instance_id (version
+// churn). A current_version that is no longer the machine's rejects it with
+// 409, changing nothing. With skip_launch the new version is not booted: a
+// machine that never booted stays created, with nothing to replace, and any
+// other is replaced and rests in stopped.
 func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
@@ -354,62 +647,125 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if s.rejectFutureSecrets(w, app, req.MinSecretsVersion) {
+		return
+	}
 	// Version churn is synchronous, matching flaps: minting the new version and
 	// marking the previous one replaced is part of the update response, not a
-	// later async step. Only the boot (replacing -> started) is deferred to the
-	// advancer, so a client can immediately
+	// later async step. Only the replacement (replacing -> started, or stopped
+	// with skip_launch) is deferred to the backend, so a client can immediately
 	// GET .../wait?instance_id=<new>&state=started.
 	newInstance := id.Instance()
 	updated, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		if req.CurrentVersion != "" && req.CurrentVersion != m.InstanceID {
+			return errVersionMismatch
+		}
 		if req.Config != nil {
 			m.Config = req.Config
 		}
 		if req.Name != "" {
 			m.Name = req.Name
 		}
+		m.MinSecretsVersion, m.SkipSecrets = req.MinSecretsVersion, req.SkipSecrets
+		state := flaps.StateReplacing
+		if req.SkipLaunch && m.State == flaps.StateCreated {
+			state = flaps.StateCreated
+		}
 		if n := len(m.Versions); n > 0 {
 			m.Versions[n-1].State = flaps.StateReplaced
 		}
 		m.InstanceID = newInstance
-		m.State = flaps.StateReplacing
+		m.State = state
 		m.Versions = append(m.Versions, flaps.MachineVersion{
 			InstanceID: newInstance,
-			State:      flaps.StateReplacing,
+			State:      state,
 		})
 		// Set UpdatedAt in the same mutation so the response reflects it (not a
 		// later touch that the returned snapshot would miss).
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
-	if s.handleLookupError(w, err) {
+	if errors.Is(err, errVersionMismatch) {
+		s.writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	s.advancer.Update(app, mID)
+	if s.handleHostDown(w, err) || s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
+		return
+	}
+	if updated.State == flaps.StateReplacing {
+		s.backend.Update(app, mID, !req.SkipLaunch)
+	}
 	writeJSON(w, http.StatusOK, updated)
 }
 
+// destroyableWithoutForce are the states a machine can be destroyed from
+// without ?force=true: the spec's "stopped, suspended, failed, pending or
+// archived" (mudflaps has no pending or archived state).
+var destroyableWithoutForce = map[flaps.MachineState]bool{
+	flaps.StateStopped:   true,
+	flaps.StateSuspended: true,
+	flaps.StateFailed:    true,
+}
+
+// errAlreadyDestroying marks a destroy of a machine that is already being
+// destroyed: the spec makes it succeed without doing anything.
+var errAlreadyDestroying = errors.New("machine is already destroying")
+
+// errNotStopped is the failed precondition of a destroy without force.
+var errNotStopped = errors.New("failed_precondition: unable to destroy machine, not currently stopped, suspended, failed, pending or archived")
+
+// deleteMachine destroys a machine. One that is not at rest (stopped,
+// suspended, failed) needs ?force=true — or ?kill=true, the parameter fly-go
+// sends — and is otherwise refused with 412, as on Fly. A machine already
+// destroying is a no-op success. The body is {} rather than the spec's
+// {"ok": true}: upstream's TestResponseShapesMatchFlaps pins it (see
+// docs/fidelity.md).
 func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
 		return
 	}
+	force := queryBool(r, "force") || queryBool(r, "kill")
 	_, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if m.State == flaps.StateDestroying {
+			return errAlreadyDestroying
+		}
+		if !force && !destroyableWithoutForce[m.State] {
+			return errNotStopped
+		}
+		// Only a forced destroy goes ahead without the host.
+		if !force {
+			if err := checkHost("machine", m.HostStatus); err != nil {
+				return err
+			}
+		}
 		m.State = flaps.StateDestroying
 		return nil
 	})
-	if s.handleLookupError(w, err) {
+	if errors.Is(err, errAlreadyDestroying) {
+		writeJSON(w, http.StatusOK, struct{}{})
+		return
+	}
+	if errors.Is(err, errNotStopped) {
+		s.writeError(w, http.StatusPreconditionFailed, err.Error())
+		return
+	}
+	if s.handleHostDown(w, err) || s.handleLookupError(w, err) {
 		return
 	}
 	s.leases.Clear(leaseKey(app, mID))
 	s.touch(app, mID)
-	s.advancer.Destroy(app, mID)
+	s.backend.Destroy(app, mID)
 	writeJSON(w, http.StatusOK, struct{}{})
 }
 
 func (s *Server) startMachine(w http.ResponseWriter, r *http.Request) {
 	// Start returns a MachineStartResponse (with the previous state), matching
 	// fly-go/flaps.
-	if prev, ok := s.transition(w, r, flaps.StateStarting, s.advancer.Start); ok {
+	if prev, ok := s.transition(w, r, flaps.StateStarting, s.backend.Start); ok {
 		writeJSON(w, http.StatusOK, flaps.MachineStartResponse{Status: "ok", PreviousState: string(prev)})
 	}
 }
@@ -422,7 +778,7 @@ func (s *Server) stopMachine(w http.ResponseWriter, r *http.Request) {
 	if r.ContentLength != 0 && !decodeJSON(w, r, &in) {
 		return
 	}
-	if _, ok := s.transition(w, r, flaps.StateStopping, s.advancer.Stop); ok {
+	if _, ok := s.transition(w, r, flaps.StateStopping, s.backend.Stop); ok {
 		writeJSON(w, http.StatusOK, struct{}{})
 	}
 }
@@ -430,7 +786,7 @@ func (s *Server) stopMachine(w http.ResponseWriter, r *http.Request) {
 func (s *Server) restartMachine(w http.ResponseWriter, r *http.Request) {
 	// force_stop is accepted (mudflaps settles instantly regardless).
 	_ = r.URL.Query().Get("force_stop")
-	if _, ok := s.transition(w, r, flaps.StateRestarting, s.advancer.Restart); ok {
+	if _, ok := s.transition(w, r, flaps.StateRestarting, s.backend.Restart); ok {
 		writeJSON(w, http.StatusOK, struct{}{})
 	}
 }
@@ -438,7 +794,7 @@ func (s *Server) restartMachine(w http.ResponseWriter, r *http.Request) {
 // suspendMachine moves a machine suspending -> suspended. Resume is a normal
 // start.
 func (s *Server) suspendMachine(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.transition(w, r, flaps.StateSuspending, s.advancer.Suspend); ok {
+	if _, ok := s.transition(w, r, flaps.StateSuspending, s.backend.Suspend); ok {
 		writeJSON(w, http.StatusOK, struct{}{})
 	}
 }
@@ -481,8 +837,10 @@ var validSignals = map[string]bool{
 }
 
 // signalMachine handles POST .../signal. It validates the signal name and that
-// the machine exists; like stop, mudflaps does not model real signal delivery.
+// the machine exists, then hands delivery to the backend (the memory backend
+// does not model real signal delivery).
 func (s *Server) signalMachine(w http.ResponseWriter, r *http.Request) {
+	app, mID := r.PathValue("app"), r.PathValue("id")
 	var in flaps.SignalRequest
 	if !decodeJSON(w, r, &in) {
 		return
@@ -491,47 +849,58 @@ func (s *Server) signalMachine(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "invalid or missing signal")
 		return
 	}
-	if _, err := s.store.GetMachine(r.PathValue("app"), r.PathValue("id")); s.handleLookupError(w, err) {
+	m, err := s.store.GetMachine(app, mID)
+	if s.handleLookupError(w, err) || s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
+		return
+	}
+	if err := s.backend.Signal(r.Context(), app, mID, in.Signal); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, struct{}{})
 }
 
-// execMachine handles POST .../exec. As a stateful fake it cannot run a command,
-// so it returns a deterministic ExecResponse (exit 0) that echoes the requested
-// command — enough for a client to exercise the request/response contract.
+// execMachine handles POST .../exec. The backend runs the command (the memory
+// backend echoes it with exit 0, see machine.Advancer.Exec).
 func (s *Server) execMachine(w http.ResponseWriter, r *http.Request) {
+	app, mID := r.PathValue("app"), r.PathValue("id")
 	var in flaps.MachineExecRequest
 	if !decodeJSON(w, r, &in) {
 		return
 	}
-	if _, err := s.store.GetMachine(r.PathValue("app"), r.PathValue("id")); s.handleLookupError(w, err) {
+	m, err := s.store.GetMachine(app, mID)
+	if s.handleLookupError(w, err) {
 		return
 	}
-	cmd := in.Cmd
-	if cmd == "" && len(in.Command) > 0 {
-		cmd = strings.Join(in.Command, " ")
-	}
-	if cmd == "" {
+	if in.CommandLine() == "" {
 		s.writeError(w, http.StatusBadRequest, "exec requires cmd or command")
 		return
 	}
-	writeJSON(w, http.StatusOK, flaps.ExecResponse{
-		ExitCode: 0,
-		Stdout:   cmd + "\n",
-		Stderr:   "",
-	})
-}
-
-// psMachine handles GET .../ps. It returns a deterministic process list (a pid-1
-// init) — mudflaps runs no real processes.
-func (s *Server) psMachine(w http.ResponseWriter, r *http.Request) {
-	if _, err := s.store.GetMachine(r.PathValue("app"), r.PathValue("id")); s.handleLookupError(w, err) {
+	if s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
 		return
 	}
-	writeJSON(w, http.StatusOK, []flaps.ProcessStat{
-		{Command: "/init", PID: 1, Directory: "/", CPU: 0, RSS: 0, Rtime: 0, Stime: 0, ListenSockets: []flaps.ListenSocket{}},
-	})
+	res, err := s.backend.Exec(r.Context(), app, mID, in)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+// psMachine handles GET .../ps with the backend's process list (the memory
+// backend reports a single pid-1 init).
+func (s *Server) psMachine(w http.ResponseWriter, r *http.Request) {
+	app, mID := r.PathValue("app"), r.PathValue("id")
+	m, err := s.store.GetMachine(app, mID)
+	if s.handleLookupError(w, err) || s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
+		return
+	}
+	procs, err := s.backend.Ps(r.Context(), app, mID)
+	if err != nil {
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, procs)
 }
 
 // transition sets a transient state and schedules the advance to rest. It
@@ -548,11 +917,14 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request, transient fl
 	}
 	var prev flaps.MachineState
 	_, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
 		prev = m.State
 		m.State = transient
 		return nil
 	})
-	if s.handleLookupError(w, err) {
+	if s.handleHostDown(w, err) || s.handleLookupError(w, err) {
 		return "", false
 	}
 	s.touch(app, mID)
@@ -754,12 +1126,57 @@ func (s *Server) releaseLease(w http.ResponseWriter, r *http.Request) {
 // Org-scoped listing flattens across every app owned by the org slug. An unknown
 // org returns an empty list, not a 404.
 
+// orgMachines lists an overview of the org's machines, oldest updated_at first
+// (ID breaks ties), in pages of ?limit= (default and cap 1000) with
+// next_cursor. ?updated_after= keeps later machines unless a cursor is given,
+// which takes precedence.
 func (s *Server) orgMachines(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.store.ListMachinesByOrg(r.PathValue("org_slug")))
+	p, err := parsePage(r, 1000, 1000, true, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
+	q := r.URL.Query()
+	machines := s.store.ListMachinesByOrg(r.PathValue("org_slug"))
+	if raw := q.Get("updated_after"); raw != "" && q.Get("cursor") == "" {
+		after, err := time.Parse(time.RFC3339, raw)
+		if err != nil {
+			s.writeError(w, http.StatusBadRequest, "updated_after must be an RFC 3339 timestamp")
+			return
+		}
+		machines = slices.DeleteFunc(machines, func(m flaps.OrgMachine) bool { return !updatedAt(m).After(after) })
+	}
+	key := func(m flaps.OrgMachine) string { return fmt.Sprintf("%020d/%s", max(updatedAt(m).UnixNano(), 0), m.ID) }
+	slices.SortFunc(machines, func(a, b flaps.OrgMachine) int { return strings.Compare(key(a), key(b)) })
+	page, next := paginate(machines, key, p)
+	resp := flaps.OrgMachinesResponse{Machines: page, NextCursor: next, ErrorRegions: []string{}}
+	if n := len(page); n > 0 {
+		resp.LastMachineID, resp.LastUpdatedAt = page[n-1].ID, page[n-1].UpdatedAt
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
+// updatedAt parses a machine's updated_at; an unparsable one sorts first.
+func updatedAt(m flaps.OrgMachine) time.Time {
+	t, _ := time.Parse(time.RFC3339Nano, m.UpdatedAt)
+	return t
+}
+
+// orgVolumes lists the org's volumes by ID, in pages of ?limit= (default and
+// cap 1000) with next_cursor.
 func (s *Server) orgVolumes(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, s.store.ListVolumesByOrg(r.PathValue("org_slug")))
+	p, err := parsePage(r, 1000, 1000, true, false)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor")
+		return
+	}
+	vols := s.store.ListVolumesByOrg(r.PathValue("org_slug"))
+	page, next := paginate(vols, func(v flaps.OrgVolume) string { return v.ID }, p)
+	resp := flaps.OrgVolumesResponse{Volumes: page, NextCursor: next}
+	if n := len(page); n > 0 {
+		resp.LastVolumeID = page[n-1].ID
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // ---- platform ----
@@ -774,8 +1191,10 @@ func (s *Server) health(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":        "ok",
 		"version":       s.version,
+		"backend":       s.backendName,
 		"implemented":   implementedPaths,
 		"unimplemented": unimplementedPaths,
+		"control":       controlPaths,
 	})
 }
 
@@ -818,6 +1237,36 @@ func (s *Server) touch(app, mID string) {
 	})
 }
 
+// rejectFutureSecrets writes a 412 failed_precondition, and reports true, when
+// a create or update asks for a secrets version newer than the app's: the
+// machine could never run with it. mudflaps applies secrets at once, so any
+// version the API has returned is satisfied.
+func (s *Server) rejectFutureSecrets(w http.ResponseWriter, app string, minVersion *uint64) bool {
+	if minVersion == nil {
+		return false
+	}
+	current, err := s.store.SecretsVersion(app)
+	if err != nil || *minVersion <= current {
+		return false
+	}
+	s.writeError(w, http.StatusPreconditionFailed, fmt.Sprintf(
+		"failed_precondition: min_secrets_version %d is newer than the app's secrets version %d", *minVersion, current))
+	return true
+}
+
+// handleVolumeHeld writes a 412 failed_precondition when err says a machine
+// would mount a volume another machine holds, and reports whether it did. The
+// spec does not document this failure; the code follows flaps' own
+// failed_precondition for a destroy that is not allowed.
+func (s *Server) handleVolumeHeld(w http.ResponseWriter, err error) bool {
+	var held *store.VolumeHeldError
+	if !errors.As(err, &held) {
+		return false
+	}
+	s.writeError(w, http.StatusPreconditionFailed, "failed_precondition: "+held.Error())
+	return true
+}
+
 // handleLookupError writes a 404 for app/machine not-found errors and reports
 // whether it wrote a response.
 func (s *Server) handleLookupError(w http.ResponseWriter, err error) bool {
@@ -834,8 +1283,15 @@ func (s *Server) handleLookupError(w http.ResponseWriter, err error) bool {
 	return true
 }
 
-func (s *Server) writeError(w http.ResponseWriter, status int, msg string) {
-	writeJSON(w, status, flaps.ErrorResponse{Error: msg, Status: status})
+// writeError writes an unclassified error: a message without a status word.
+func (s *Server) writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, flaps.ErrorResponse{Error: msg})
+}
+
+// writeErrorStatus writes an error classified with one of the spec's status
+// words.
+func (s *Server) writeErrorStatus(w http.ResponseWriter, code int, status flaps.ErrorStatus, msg string) {
+	writeJSON(w, code, flaps.ErrorResponse{Error: msg, Status: status})
 }
 
 func leaseKey(app, machineID string) string { return app + "/" + machineID }
@@ -873,6 +1329,13 @@ func clampTimeout(raw string) time.Duration {
 	}
 }
 
+// queryBool reports whether the query parameter is a true boolean ("true",
+// "1", …); anything else, including absence, is false.
+func queryBool(r *http.Request, name string) bool {
+	v, err := strconv.ParseBool(r.URL.Query().Get(name))
+	return err == nil && v
+}
+
 func defaultString(v, fallback string) string {
 	if v == "" {
 		return fallback
@@ -890,10 +1353,7 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 		// the endpoints that accept optional bodies.
 		return true
 	}
-	writeJSON(w, http.StatusBadRequest, flaps.ErrorResponse{
-		Error:  "invalid JSON body: " + err.Error(),
-		Status: http.StatusBadRequest,
-	})
+	writeJSON(w, http.StatusBadRequest, flaps.ErrorResponse{Error: "invalid JSON body: " + err.Error()})
 	return false
 }
 

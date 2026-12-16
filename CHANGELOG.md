@@ -6,6 +6,240 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Machine backends. The machine lifecycle (create, start, stop, restart,
+  suspend, update, destroy), `exec`/`signal`/`ps`, volumes and apps now go
+  through a backend interface (`internal/backend`), so a backend that runs real
+  workloads can sit behind the same API. The existing in-memory state machine
+  is the `memory` backend: the default, with unchanged behavior. Select a
+  backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
+  startup. `/_mudflaps/health` reports the running backend.
+- `POST /v1/apps/{app}/secrets` sets and deletes secrets in bulk
+  (`{"values": {name: value}}`, `null` deletes), atomically and under a single
+  new secrets version.
+- `PUT /v1/apps/{app}/volumes/{vol}/extend` grows a volume (never shrinks it,
+  `400` otherwise) and answers `{needs_restart, volume}`; `needs_restart` is
+  set when the volume is attached to a machine.
+- Volume creation honors `snapshot_retention` (default 5 days),
+  `auto_backup_enabled` (default `true`), `require_unique_zone` (default
+  `true`: same-named volumes land in different zones) and
+  `unique_zone_app_wide`.
+- Pagination as in the spec: the certificate list always pages (25 by
+  default, at most 500, `next_cursor`, `total_count`, `filter`); the app list
+  pages with `limit`/`cursor` (`next_cursor`, `total_apps`); the machine and
+  volume lists page with `limit` and return the cursor in the
+  `fly-next-cursor` header.
+- Volume snapshots: `GET`/`POST /v1/apps/{app}/volumes/{vol}/snapshots` list
+  and take snapshots, which expire after the volume's `snapshot_retention`
+  days on the injected clock; `snapshot_id` at volume creation restores from
+  one.
+- `host_status` on machines and volumes (`ok` from creation), with control
+  routes to inject `unknown` or `unreachable`:
+  `PUT /_mudflaps/apps/{app}/machines/{id}/host_status` and
+  `PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status`. A machine whose host
+  is not `ok` answers its config as `incomplete_config`, as flaps does.
+  The store keeps what a client injects apart from what the backend observes;
+  the injected status wins until `DELETE` on the same route withdraws it.
+  `/_mudflaps/health` lists these routes under `control`.
+- Machines carry `version` (the same value as `instance_id`), and an update
+  with a `current_version` that is no longer the machine's answers `409`
+  without changing it. `lease_ttl` on create takes a lease and returns its
+  `nonce` in the create response. `checks` report the config's checks
+  (`config.checks` by name, service checks as `servicecheck-NN-<type>-<port>`),
+  `passing` while the machine is started and `warning` otherwise.
+- Machine `events`: each settled operation records an event (`launch`,
+  `start`, `stop`, `restart`, `suspend`, `update`; `exit` for a process that
+  ended on its own), newest first and at most 20, with the resulting state as
+  `status`.
+- `min_secrets_version` and `skip_secrets` on machine create and update; a
+  `min_secrets_version` newer than the app's secrets version answers `412`.
+- The `docker` backend (`-backend docker` / `MUDFLAPS_BACKEND=docker`): machines
+  run as real containers on a Docker Engine, driven through its HTTP API with
+  the standard library. Apps are bridge networks, volumes are Docker volumes;
+  a machine's image (pulled for `linux/amd64` when missing), `env` plus the
+  app's secrets, `init`, `guest`, `mounts`, `files`, `stop_config` and
+  `restart` shape its container, and create/start/stop/restart/suspend
+  (`docker pause`)/update (container recreated on the same volumes)/destroy,
+  exec, signal and ps act on it. Every resource carries the
+  `MUDFLAPS_DOCKER_PREFIX` name prefix and the `MUDFLAPS_DOCKER_NAMESPACE`
+  label, and only resources with that label are touched; mudflaps exits when
+  the daemon (`MUDFLAPS_DOCKER_HOST`) does not answer, and refuses to start
+  over a namespace's leftovers unless `-docker-clean` removes them.
+- `-docker-clean-on-exit` / `MUDFLAPS_DOCKER_CLEAN_ON_EXIT`: the docker backend
+  removes all of its namespace's resources when mudflaps stops (off by
+  default), so a `compose down`/`up` cycle starts clean.
+- The docker backend knows where each machine listens (its IP on the app's
+  network). When mudflaps runs in a container — `MUDFLAPS_DOCKER_SELF`, or
+  detected from `/proc/self/mountinfo` — it joins every app's network as the
+  app is created and leaves it before the network is removed.
+- mudflaps' Fly Proxy (`MUDFLAPS_PROXY_ADDR`, off when empty): routes HTTP by
+  the `Host` header — `<app>.<MUDFLAPS_PROXY_DOMAIN>` (default `localhost`) or
+  any hostname with a certificate on an app — to the app's started machines,
+  round-robin, on the internal port of their HTTP service. It streams
+  (server-sent events, large uploads, WebSocket and other upgrades), sets
+  Fly's request headers (`Fly-Client-IP`, `X-Forwarded-For`/`-Proto`/`-Port`/
+  `-SSL`, `Fly-Forwarded-Port`, `Fly-Region`, `Via`), and closes connections
+  idle for 60 s. It needs a backend that runs machines (docker).
+- Proxy autostart and autostop. A request to an app with nothing running
+  wakes one machine — a suspended one first — exactly once however many
+  requests arrive together, then waits (up to 60 s) for it to be started and
+  for its port to answer. Every `MUDFLAPS_PROXY_IDLE` (default 5 minutes, after
+  Fly's "every few minutes" stop loop) the proxy stops or suspends, per its
+  service's `autostop`, at most one machine per region that has had no traffic
+  for that long, keeping `min_machines_running`. Services that say nothing
+  autostart and never autostop, as on Fly.
+- `/.fly/api` for docker machines: each machine gets a Unix socket mounted at
+  `/.fly/api` that serves the Machines API restricted to its own app (other
+  apps and org-wide routes answer `403`), reachable by non-root processes. It
+  lives in mudflaps' data directory (`MUDFLAPS_DATA_DIR`, `/var/lib/mudflaps`
+  in the image, emptied per namespace at start and stop): on the host it is
+  bind-mounted; in a container the directory is a named volume
+  (`MUDFLAPS_DATA_VOLUME`) that machines mount with a subpath (Engine API
+  1.45+).
+- The docker backend derives `host_status` from the daemon: it pings it every
+  `MUDFLAPS_DOCKER_PING_INTERVAL` (5 s) and, after
+  `MUDFLAPS_DOCKER_PING_FAILURES` (3) failures in a row, reports every machine
+  and volume `unreachable`, then `ok` when it answers again (and checks the
+  started machines' containers, whose exits sent no event meanwhile); a
+  machine or volume whose inspect fails with anything but a 404 is `unknown`
+  until an inspect succeeds. An injected status still wins.
+- Docker volume snapshots hold the volume's data: a snapshot copies its files
+  (through a helper container, also while a machine runs on it) into
+  `<data dir>/<namespace>/snapshots/`, with the real `size` and `sha256:`
+  digest, and `snapshot_id` restores them into the new volume. Helpers run
+  the image of the volume's last machine, or `MUDFLAPS_DOCKER_HELPER_IMAGE`
+  (never pulled). The data goes when the snapshot expires, with its app, and
+  with the namespace's data dir.
+- Docker backend: `-docker-shared-containers` (`MUDFLAPS_DOCKER_SHARED_CONTAINERS`,
+  `name[:alias],…`) attaches containers mudflaps does not manage — a mail
+  server of the same Compose project, say — to every app's network as it is
+  created, with an optional alias, so the machines reach them by name. They
+  are detached before the network is removed.
+- Docker backend: `-docker-labels` (`MUDFLAPS_DOCKER_LABELS`, `key=value,…`)
+  puts labels of your own on every container, network and volume mudflaps
+  creates, next to its `mudflaps.*` ones (whose keys it refuses).
+- Certificate issuance on demand: with `-certificate-issue-delay`
+  (`MUDFLAPS_CERTIFICATE_ISSUE_DELAY`, a Go duration) every ACME certificate
+  is issued that long after it was requested (`0s`: at once), worked out at
+  each read on the clock. An issued certificate is `active` and `configured`,
+  with Fly's `certificates` entry (`source: "fly"`, `created_at`,
+  `expires_at`, an `ecdsa` key from `lets_encrypt`); the list shows
+  `configured`, `acme_requested` and `has_fly_certificate`. Unset, nothing
+  changes: certificates stay pending. Asking again for a hostname's
+  certificate does not restart its issuance.
+
+### Changed
+
+- The `Dockerfile` pins its base images by digest, as the build arguments
+  `BUILD_IMAGE` and `RUNTIME_IMAGE` (pass others to override them), and drops
+  the `# syntax=` line, so a build fetches no Dockerfile frontend.
+- Error bodies follow the spec: `{"error": "..."}`, with a `status` word only
+  for a classified failure instead of the HTTP code as a number (which
+  clients such as fly-go, reading `status` as a string, could not decode).
+  Creating an app whose name is taken answers `422` with
+  `"status": "name_taken"` and `Name has already been taken` (was `409`).
+- Apps read back with the spec's App shape: `id`, `internal_numeric_id`,
+  `organization` as an object (`slug`, `name`, `internal_numeric_id`) instead
+  of the slug string, `network`, `network_cidr`, and live `machine_count` and
+  `volume_count`.
+- `POST /v1/apps` takes the spec's body: `name` (with `app_name` still accepted
+  as an alias), `network` (kept on the app, `default` when omitted) and
+  `enable_subdomains` (accepted, not modeled). An `idempotency_key` makes a
+  retry return the app the first request created — also when the retry omits
+  the name — and rejects the same key with another name with `422`.
+- `services[].autostop` answers like real Fly: `"off"` and `"stop"` read back
+  as the legacy booleans `false` and `true`, as the Machines API still does for
+  older clients; `"suspend"` and booleans read back unchanged.
+- `POST /v1/apps/{app}/secrets/{name}` answers `201`, as in the spec (was
+  `200`).
+- Volumes always carry `snapshot_retention` and `auto_backup_enabled` (even
+  when zero or `false`) and `attached_alloc_id`, as fly-go's Volume does.
+- `DELETE` of a certificate or an IP assignment answers `204` with no body, as
+  in the spec (was `200 {}`).
+- `DELETE /v1/apps/{app}/machines/{id}` refuses a machine that is not stopped,
+  suspended or failed with `412` and a `failed_precondition` message, as Fly
+  does, unless the request carries `?force=true` (or `?kill=true`, which
+  fly-go sends). It used to destroy a machine in any state.
+- Lists answer in a stable order (apps, secrets, certificates by name;
+  machines and volumes by ID; IPs by address) instead of Go's random map
+  order.
+- `GET /v1/apps` requires `org_slug`, as in the spec, and lists only that
+  organization's apps.
+- Certificates are created at `POST /v1/apps/{app}/certificates/acme`, which
+  answers `201`, as on Fly; `POST /v1/apps/{app}/certificates` now answers
+  `404` like the real router instead of creating one (#69).
+- Creating or updating a machine so that it mounts a volume another machine
+  holds answers `412` (`failed_precondition`) and changes nothing; it used to
+  succeed and leave the volume with its holder.
+- Deleting a volume that is attached to a machine answers `412`
+  (`failed_precondition`) and leaves the volume; it used to delete it.
+- While a machine's or volume's `host_status` (injected, or observed by the
+  backend) is not `ok`, the operations that need the host answer `503`
+  (`unavailable: …`) and change nothing: start, stop, restart, suspend,
+  update, exec, signal, ps and a destroy without `force` on a machine;
+  extend, snapshot and delete on a volume. Reads and a forced destroy still
+  work.
+- `GET /v1/orgs/{org}/machines` and `/volumes` answer the spec's objects
+  instead of bare arrays: machine overviews (with `app_name`, `version` and a
+  reduced config) oldest `updated_at` first with `next_cursor`,
+  `last_machine_id`, `last_updated_at` and `error_regions`, and volumes (with
+  `app_name`) with `next_cursor` and `last_volume_id`. Both page with `limit`
+  (default and cap 1000); the machine list takes `updated_after`.
+- Destroying a machine that is already `destroying` succeeds without doing
+  anything, as the spec describes (it answered `412` without `force`).
+- Secret values are now kept in memory (still never returned by the API, never
+  written to disk), so a backend that runs workloads can inject them.
+
+### Fixed
+
+- The OpenAPI links in `CONTRIBUTING.md`, the API coverage page and the
+  `internal/flaps` package doc pointed at
+  `https://docs.machines.dev/spec/openapi3.json`, which now redirects to a 404;
+  they point at `https://docs.fly.io/api/machines/openapi.json`.
+- A machine's `config` now reads back as the client sent it. Members mudflaps
+  does not model — `files`, `init`, `stop_config`, `checks`, `dns`,
+  `processes`, `services[].autostop`/`autostart`/`min_machines_running`/
+  `checks`, `ports[].force_https`/`tls_options`/`http_options`, extra `guest`,
+  `restart` and `mounts` members, and anything the API adds later — were
+  dropped on decode, so a deployed config looked drifted on every read. They
+  are now kept verbatim on the object they belong to and echoed by create,
+  get, list, org list and update; an update still replaces the config whole.
+- A volume's `attached_machine_id` was always `null`. It now follows the
+  `config.mounts` of the app's machines: set when a machine that mounts the
+  volume is created or updated, cleared when the mount is dropped or the
+  machine is destroyed.
+- Every machine had the same `private_ip`. Each now gets a distinct address
+  inside its app's `network_cidr`.
+- An update ignored `skip_launch` and always booted the new version. With
+  `skip_launch` the new version is recorded without booting: the machine goes
+  through `replacing` and rests in `stopped` (an `update` event, no `launch`),
+  or stays `created` if it never booted. This holds for both backends.
+- Docker backend: deleting an app right after destroying one of its machines
+  with `force` answered `500`, because the daemon was still removing the
+  machine's container and refused a second removal (`409`, "removal … already
+  in progress"). mudflaps now waits for a removal already under way, here and
+  wherever it removes a container, and removes the app's volumes and network
+  only once its containers are gone.
+- Docker backend: an operation queued on a machine (an update, a restart)
+  could run while its app was being deleted, or after its volume was, and
+  create a container mounting a volume mudflaps had removed. Docker then
+  created that volume again, empty and without labels, out of reach of the
+  cleanup by namespace. Once an app's deletion starts its machines' queued
+  operations are dropped, and a container is created only after checking that
+  its volumes still exist (a machine whose volume is gone settles in
+  `failed`).
+- Docker backend, mudflaps in a container: joining the network of a new app
+  whose name sorted before mudflaps' own network moved mudflaps' default
+  gateway, and its published ports, to the app's network (Docker 28+), so the
+  request creating the app dropped. mudflaps now negotiates up to Engine API
+  1.48 and, from that version on, joins app networks — for itself and the
+  shared containers — with gateway priority `-1`. The Compose example in the
+  docs also gives the project's network `gw_priority: 1`.
+- A new ACME certificate answered `status: "pending"` and no `certificates`
+  member. As on Fly, it is now `pending_validation`, with an empty
+  `certificates` list.
+
 ## [0.5.0] - 2026-07-16
 
 ### Added

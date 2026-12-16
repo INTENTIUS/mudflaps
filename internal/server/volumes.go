@@ -2,21 +2,35 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
+// listVolumes answers the app's volumes sorted by ID, all at once unless
+// ?limit= (1–1000) asks for pages; the next page's cursor is then in the
+// fly-next-cursor header.
 func (s *Server) listVolumes(w http.ResponseWriter, r *http.Request) {
+	p, err := parsePage(r, 0, 1000, false, true)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, "invalid limit or cursor: limit must be between 1 and 1000, and a cursor requires it")
+		return
+	}
 	vols, err := s.store.ListVolumes(r.PathValue("app"))
 	if errors.Is(err, store.ErrAppNotFound) {
 		s.writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
-	writeJSON(w, http.StatusOK, vols)
+	page, next := paginate(vols, func(v flaps.Volume) string { return v.ID }, p)
+	if next != "" {
+		w.Header().Set(NextCursorHeader, next)
+	}
+	writeJSON(w, http.StatusOK, page)
 }
 
 func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
@@ -37,20 +51,60 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 	if req.SizeGb != nil {
 		size = *req.SizeGb
 	}
-	v := flaps.Volume{
-		ID:        id.Volume(),
-		Name:      req.Name,
-		State:     "created",
-		SizeGb:    size,
-		Region:    defaultString(req.Region, "local"),
-		Zone:      "local-1",
-		Encrypted: req.Encrypted == nil || *req.Encrypted, // encrypted by default, like Fly
-		CreatedAt: s.clk.Now().UTC().Format(time.RFC3339Nano),
+	if req.SnapshotID != nil && *req.SnapshotID != "" {
+		// Restoring from a snapshot: the volume is at least as large as the
+		// one the snapshot was taken from.
+		snap, err := s.store.GetSnapshot(app, *req.SnapshotID, s.clk.Now())
+		if err != nil {
+			s.writeError(w, http.StatusNotFound, "snapshot not found")
+			return
+		}
+		size = max(size, snap.VolumeSize)
 	}
-	created, err := s.store.CreateVolume(app, v)
+	retention := flaps.DefaultSnapshotRetention
+	if req.SnapshotRetention != nil {
+		retention = *req.SnapshotRetention
+	}
+	autoBackup := flaps.DefaultAutoBackupEnabled
+	if req.AutoBackupEnabled != nil {
+		autoBackup = *req.AutoBackupEnabled
+	}
+	v := flaps.Volume{
+		ID:                id.Volume(),
+		Name:              req.Name,
+		State:             "created",
+		SizeGb:            size,
+		Region:            defaultString(req.Region, "local"),
+		Encrypted:         req.Encrypted == nil || *req.Encrypted, // encrypted by default, like Fly
+		SnapshotRetention: retention,
+		AutoBackupEnabled: autoBackup,
+		CreatedAt:         s.clk.Now().UTC().Format(time.RFC3339Nano),
+		HostStatus:        flaps.HostStatusOK,
+	}
+	policy := store.UniqueZoneForName // require_unique_zone defaults to true
+	switch {
+	case req.RequireUniqueZone != nil && !*req.RequireUniqueZone:
+		policy = store.AnyZone
+	case req.UniqueZoneAppWide != nil && *req.UniqueZoneAppWide:
+		policy = store.UniqueZoneAppWide
+	}
+	created, err := s.store.CreateVolumeInZone(app, v, policy)
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 		return
+	}
+	if err := s.backend.CreateVolume(r.Context(), app, created); err != nil {
+		_, _ = s.store.DeleteVolume(app, created.ID)
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
+	if snap, ok := s.backend.(backend.Snapshotter); ok && req.SnapshotID != nil && *req.SnapshotID != "" {
+		if err := snap.RestoreVolume(r.Context(), app, created, *req.SnapshotID); err != nil {
+			_ = s.backend.DestroyVolume(r.Context(), app, created)
+			_, _ = s.store.DeleteVolume(app, created.ID)
+			s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, created)
 }
@@ -84,9 +138,112 @@ func (s *Server) updateVolume(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, updated)
 }
 
-func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
-	deleted, err := s.store.DeleteVolume(r.PathValue("app"), r.PathValue("vol"))
+// extendVolume handles PUT .../volumes/{vol}/extend: grow a volume, never
+// shrink it. A volume attached to a machine reports needs_restart, the path a
+// client must handle when the filesystem cannot grow online.
+func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
+	app, vol := r.PathValue("app"), r.PathValue("vol")
+	var req flaps.ExtendVolumeRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	var current int
+	updated, err := s.store.UpdateVolume(app, vol, func(v *flaps.Volume) error {
+		if err := checkHost("volume", v.HostStatus); err != nil {
+			return err
+		}
+		current = v.SizeGb
+		if req.SizeGb <= v.SizeGb {
+			return errVolumeNotLarger
+		}
+		v.SizeGb = req.SizeGb
+		return nil
+	})
+	if s.handleHostDown(w, err) {
+		return
+	}
+	if errors.Is(err, errVolumeNotLarger) {
+		s.writeError(w, http.StatusBadRequest, fmt.Sprintf("size_gb must be larger than the volume's current size (%d GB)", current))
+		return
+	}
 	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, flaps.ExtendVolumeResponse{Volume: updated, NeedsRestart: updated.AttachedMachine != nil})
+}
+
+// listVolumeSnapshots handles GET .../volumes/{vol}/snapshots: the volume's
+// snapshots that have not expired, oldest first.
+func (s *Server) listVolumeSnapshots(w http.ResponseWriter, r *http.Request) {
+	snaps, err := s.store.ListSnapshots(r.PathValue("app"), r.PathValue("vol"), s.clk.Now())
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, snaps)
+}
+
+// createVolumeSnapshot handles POST .../volumes/{vol}/snapshots: take a
+// snapshot now, kept for the volume's snapshot_retention days. It answers 200
+// with no body, as the spec does. A backend.Snapshotter copies the data and
+// gives the size and digest; otherwise the snapshot is a record only.
+func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
+	app, vol := r.PathValue("app"), r.PathValue("vol")
+	v, err := s.store.GetVolume(app, vol)
+	if s.handleVolumeLookup(w, err) || s.handleHostDown(w, checkHost("volume", v.HostStatus)) {
+		return
+	}
+	now := s.clk.Now()
+	days := v.SnapshotRetention
+	expiresAt := now.Add(time.Duration(days) * 24 * time.Hour)
+	snap := flaps.VolumeSnapshot{
+		ID:            id.Snapshot(),
+		VolumeSize:    v.SizeGb,
+		Digest:        id.Nonce(),
+		CreatedAt:     now.UTC().Format(time.RFC3339Nano),
+		Status:        "created",
+		RetentionDays: &days,
+	}
+	if b, ok := s.backend.(backend.Snapshotter); ok {
+		size, digest, err := b.SnapshotVolume(r.Context(), app, v, snap.ID, expiresAt)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+			return
+		}
+		snap.Size, snap.Digest = int(size), digest
+	}
+	err = s.store.CreateSnapshot(app, vol, snap, expiresAt)
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+// errVolumeNotLarger rejects an extend that would not grow the volume.
+var errVolumeNotLarger = errors.New("volume would not grow")
+
+func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
+	app, vol := r.PathValue("app"), r.PathValue("vol")
+	v, err := s.store.GetVolume(app, vol)
+	if s.handleVolumeLookup(w, err) {
+		return
+	}
+	// A volume attached to a machine, or on a host that is not ok, is refused
+	// before the backend sees it.
+	if v.AttachedMachine != nil {
+		s.handleVolumeHeld(w, &store.VolumeHeldError{VolumeID: v.ID, MachineID: *v.AttachedMachine})
+		return
+	}
+	if s.handleHostDown(w, checkHost("volume", v.HostStatus)) {
+		return
+	}
+	// Release the backend's volume first: on failure the record stays, so the
+	// client can retry instead of losing track of the volume.
+	if err := s.backend.DestroyVolume(r.Context(), app, v); err != nil {
+		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+		return
+	}
+	deleted, err := s.store.DeleteVolume(app, vol)
+	if s.handleVolumeHeld(w, err) || s.handleVolumeLookup(w, err) {
 		return
 	}
 	writeJSON(w, http.StatusOK, deleted)

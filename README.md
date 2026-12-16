@@ -25,7 +25,10 @@ Testing a Machines-API client, such as an infrastructure-as-code applier, requir
 - Synchronous version churn: an update mints a new `instance_id`, marks the prior version `replaced`, and returns the new version in the response.
 - Deploy-failure injection: a machine whose `config.image` is the sentinel `mudflaps/unpullable` settles into `failed` instead of `started`, modeling a boot-time image-pull failure ("unable to pull image, canceling deploy"). A client that waits for `started` observes a deploy that never comes up — its failure path, tested offline.
 - `/wait` long-poll that blocks until a target state or returns `408`; the deadline is measured on the injected clock, so timeouts are deterministic in tests.
-- A `/_mudflaps/health` endpoint that reports the implemented paths; the roadmap is currently empty — every documented endpoint mudflaps targets is built.
+- Host-status injection: `PUT /_mudflaps/apps/{app}/machines/{id}/host_status` (and the same for volumes) sets `host_status` to `unknown` or `unreachable` (`DELETE` withdraws it); a machine on such a host answers its config as `incomplete_config`, as flaps does.
+- A `/_mudflaps/health` endpoint that reports the running backend and the implemented paths; the roadmap is currently empty — every documented endpoint mudflaps targets is built.
+- Two backends: `memory` (the default; nothing runs) and `docker`, which runs every machine as a real container on a Docker Engine — real images, `exec`, files, volumes and crashes — through the Engine API, with no Docker SDK. Docker machines get Fly's `/.fly/api` socket, volume snapshots hold the real data, and `host_status` follows the daemon's health.
+- A Fly Proxy (with the docker backend): routes HTTP by `Host` to an app's machines, autostarts and autostops them, streams SSE, uploads and WebSocket. See the [proxy docs](./docs/proxy.md).
 - Single static binary and distroless container image; no runtime dependencies.
 
 ## Quick start
@@ -52,6 +55,17 @@ export FLY_FLAPS_BASE_URL=http://localhost:4280
 
 The listen address is configurable with `-addr` or `MUDFLAPS_ADDR` (default
 `:4280`, matching Fly's internal `_api.internal:4280`).
+
+What sits behind the machines is chosen with `-backend` or `MUDFLAPS_BACKEND`.
+`memory`, the default, runs nothing: it moves machines through their states on
+short timers. `docker` runs every machine as a real container on a Docker
+Engine (see the [docker backend docs](./docs/docker-backend.md)). An unknown
+name stops mudflaps at startup.
+
+ACME certificates stay pending, since nothing validates DNS here. To have them
+issued, set `-certificate-issue-delay` or `MUDFLAPS_CERTIFICATE_ISSUE_DELAY` to
+a Go duration: `0s` issues each certificate at once, `5s` five seconds after it
+was requested.
 
 ## Usage example
 

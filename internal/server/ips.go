@@ -56,7 +56,7 @@ func (s *Server) deleteIP(w http.ResponseWriter, r *http.Request) {
 	case err != nil:
 		s.writeError(w, http.StatusInternalServerError, err.Error())
 	default:
-		writeJSON(w, http.StatusOK, struct{}{})
+		w.WriteHeader(http.StatusNoContent)
 	}
 }
 

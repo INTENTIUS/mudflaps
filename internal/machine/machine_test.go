@@ -227,7 +227,7 @@ func TestUpdateBootsReplacingToStarted(t *testing.T) {
 		t.Fatalf("seed churn: %v", err)
 	}
 
-	a.Update("demo", "m1")
+	a.Update("demo", "m1", true)
 	clk.Advance(time.Second)
 
 	after, err := s.GetMachine("demo", "m1")
@@ -243,5 +243,34 @@ func TestUpdateBootsReplacingToStarted(t *testing.T) {
 	}
 	if prior := after.Versions[len(after.Versions)-2]; prior.State != flaps.StateReplaced {
 		t.Fatalf("prior version state = %q, want replaced", prior.State)
+	}
+}
+
+// TestUpdateWithoutLaunchRestsStopped: an update with skip_launch replaces the
+// machine without booting it, so it rests replacing -> stopped, even with an
+// image that would fail to boot.
+func TestUpdateWithoutLaunchRestsStopped(t *testing.T) {
+	s, clk, a := newFixture(t)
+	seed(t, s)
+	if _, err := s.UpdateMachine("demo", "m1", func(m *flaps.Machine) error {
+		m.Config = &flaps.MachineConfig{Image: flaps.UnpullableImage}
+		m.State = flaps.StateReplacing
+		return nil
+	}); err != nil {
+		t.Fatalf("seed churn: %v", err)
+	}
+
+	a.Update("demo", "m1", false)
+	clk.Advance(time.Second)
+
+	after, err := s.GetMachine("demo", "m1")
+	if err != nil {
+		t.Fatalf("GetMachine: %v", err)
+	}
+	if after.State != flaps.StateStopped {
+		t.Fatalf("state = %q, want stopped", after.State)
+	}
+	if ev := after.Events[0]; ev.Type != flaps.EventUpdate || ev.Status != string(flaps.StateStopped) {
+		t.Fatalf("last event = %+v, want update/stopped", ev)
 	}
 }

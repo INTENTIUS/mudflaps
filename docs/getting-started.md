@@ -23,6 +23,42 @@ mudflaps -addr :8080
 MUDFLAPS_ADDR=:8080 mudflaps
 ```
 
+## Choose a backend
+
+The backend is what realizes machines, volumes and apps behind the API. Pick it
+with `-backend` or the `MUDFLAPS_BACKEND` environment variable:
+
+```sh
+mudflaps -backend memory
+# or
+MUDFLAPS_BACKEND=memory mudflaps
+```
+
+`memory` is the default: nothing runs behind a machine, states advance on short
+timers, and `exec`/`ps`/`signal` answer deterministically. `docker` runs each
+machine as a real container on a Docker Engine; see
+[The docker backend](docker-backend.md) for its configuration and how to run it
+in a container. An unknown name stops mudflaps at startup with the list of
+available backends.
+
+## Issue certificates
+
+Nothing validates DNS here, so an ACME certificate
+(`POST /v1/apps/{app}/certificates/acme`) stays `pending_validation` by
+default. To test a client that waits for its certificate, have mudflaps issue
+certificates after a delay with `-certificate-issue-delay` or the
+`MUDFLAPS_CERTIFICATE_ISSUE_DELAY` environment variable, a Go duration:
+
+```sh
+mudflaps -certificate-issue-delay 5s
+# or, issued at once:
+MUDFLAPS_CERTIFICATE_ISSUE_DELAY=0s mudflaps
+```
+
+A certificate turns `active` and `configured` once the delay has passed since
+it was requested; [Fidelity](fidelity.md#certificates) shows its shape.
+A duration that does not parse, or a negative one, stops mudflaps at startup.
+
 ## Point a client at it
 
 Machines-API clients read a base-URL override from the environment. Set it to
@@ -61,5 +97,5 @@ curl -s "$BASE/v1/apps/demo/machines/$MID" | jq '{id, state, instance_id}'
 curl -s http://localhost:4280/_mudflaps/health | jq
 ```
 
-The response reports the running version and lists implemented and roadmap
-paths.
+The response reports the running version and backend, and lists implemented
+and roadmap paths.
