@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -575,7 +574,9 @@ func (b *Backend) Close() error {
 		b.api.closeAll()
 	}
 	b.forgetSnapshots()
-	_ = os.RemoveAll(b.dataRoot)
+	if err := clearData(b.dataRoot); err != nil {
+		b.log.Warn("the data dir stays", "err", err)
+	}
 	if !b.cfg.CleanOnExit {
 		return nil
 	}

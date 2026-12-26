@@ -273,25 +273,58 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	return b, nil
 }
 
+// dataMarker is the file that marks <DataDir>/<namespace> as mudflaps' own to
+// remove.
+const dataMarker = ".mudflaps-data"
+
 // setupData settles <DataDir>/<namespace> and clears what an earlier run left
 // there: like the store, the sockets and snapshots it holds only make sense
-// for this run.
+// for this run. A directory mudflaps did not make is an error.
 func (b *Backend) setupData() error {
 	dir := b.cfg.DataDir
 	if dir == "" {
 		dir = filepath.Join(os.TempDir(), "mudflaps-data")
 	}
 	root := filepath.Join(dir, b.cfg.Namespace)
-	if err := os.RemoveAll(root); err != nil {
-		return fmt.Errorf("data dir: clearing %s: %w", root, err)
+	if err := clearData(root); err != nil {
+		return fmt.Errorf("data dir: %w", err)
 	}
 	if err := os.MkdirAll(root, 0o755); err != nil {
+		return fmt.Errorf("data dir: %w", err)
+	}
+	const says = "mudflaps made this directory and removes it, with all that is in it.\n"
+	if err := os.WriteFile(filepath.Join(root, dataMarker), []byte(says), 0o644); err != nil {
 		return fmt.Errorf("data dir: %w", err)
 	}
 	_ = os.Chmod(dir, 0o755)
 	_ = os.Chmod(root, 0o755)
 	b.dataRoot = root
 	return nil
+}
+
+// clearData removes a namespace's data directory if it is empty or carries
+// dataMarker, and refuses to otherwise. One that does not exist is clear.
+func clearData(root string) error {
+	info, err := os.Lstat(root)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%s is not a directory", root)
+	}
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return err
+	}
+	if len(entries) > 0 {
+		if marker, err := os.Lstat(filepath.Join(root, dataMarker)); err != nil || !marker.Mode().IsRegular() {
+			return fmt.Errorf("%s holds files and no %s, so mudflaps did not make it: remove it, or choose another -data-dir or -docker-namespace", root, dataMarker)
+		}
+	}
+	return os.RemoveAll(root)
 }
 
 // ---- names and labels ----

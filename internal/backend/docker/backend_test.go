@@ -366,7 +366,8 @@ func TestDataDir(t *testing.T) {
 	cfg := testConfig(fd)
 	stale := filepath.Join(cfg.DataDir, "test", "snapshots", "demo", "old.tar")
 	other := filepath.Join(cfg.DataDir, "other", "keep")
-	for _, p := range []string{stale, other} {
+	marker := filepath.Join(cfg.DataDir, "test", dataMarker)
+	for _, p := range []string{stale, other, marker} {
 		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -392,5 +393,36 @@ func TestDataDir(t *testing.T) {
 	}
 	if _, err := os.Stat(other); err != nil {
 		t.Errorf("another namespace's file is gone: %v", err)
+	}
+}
+
+// TestDataDirNotOurs: Open refuses a directory with files and no marker, and
+// Close leaves one that has lost its marker; an empty one is taken.
+func TestDataDirNotOurs(t *testing.T) {
+	fd := newFakeDaemon(t)
+	cfg := testConfig(fd)
+	root := filepath.Join(cfg.DataDir, "test")
+	theirs := filepath.Join(root, "thesis.txt")
+	if err := os.Mkdir(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Open(t.Context(), cfg, store.New(), nil, nil)
+	if err != nil {
+		t.Fatalf("Open on an empty directory: %v", err)
+	}
+	if err := os.WriteFile(theirs, []byte("years of work"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(root, dataMarker)); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(t.Context(), cfg, store.New(), nil, nil); err == nil || !strings.Contains(err.Error(), dataMarker) {
+		t.Fatalf("Open over a directory that is not mudflaps' = %v, want it refused", err)
+	}
+	if _, err := os.Stat(theirs); err != nil {
+		t.Fatalf("a file of someone else's: %v, want it kept", err)
 	}
 }

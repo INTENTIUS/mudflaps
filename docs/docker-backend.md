@@ -318,7 +318,9 @@ status always wins over the daemon's view, until `DELETE` withdraws it.
 `MUDFLAPS_DATA_DIR` holds, per namespace, what mudflaps keeps on disk: the
 `/.fly/api` sockets and the volume snapshots. Like the store, it only makes
 sense for one run: mudflaps empties `<data dir>/<namespace>` at start and
-removes it when it stops.
+removes it when it stops. It puts a file `.mudflaps-data` in that directory and
+removes only one that has it: over a directory with files and without the
+marker it refuses to start.
 
 ## Running mudflaps in a container
 
