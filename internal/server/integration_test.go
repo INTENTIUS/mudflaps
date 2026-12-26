@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -193,7 +194,9 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	front := proxy.New(proxy.Config{Idle: idle, WakeTimeout: 30 * time.Second}, srv.Store(), machines, srv, nil, nil)
+	// A machine reads started once its container runs, before its process listens:
+	// the proxy tries it again for a while.
+	front := proxy.New(proxy.Config{Idle: idle, WakeTimeout: 30 * time.Second, RefusedRetry: 30 * time.Second}, srv.Store(), machines, srv, nil, nil)
 	ts := httptest.NewServer(srv.Handler())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -303,9 +306,20 @@ func (s *stack) countEvents(app, id, typ string) int {
 	return n
 }
 
+// needsLinux skips a test in which this process connects to a container's address
+// or a container to this process's socket: where Docker runs in a virtual machine
+// (macOS, Windows) neither gets through.
+func needsLinux(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("the daemon runs in a virtual machine: no route to its containers, and no Unix socket shared with them")
+	}
+}
+
 // TestIntegrationProxy: the proxy routes to the container, and wakes a stopped
 // and a suspended machine (once, however many requests arrive together).
 func TestIntegrationProxy(t *testing.T) {
+	needsLinux(t)
 	s := startStack(t, time.Hour)
 	m := s.app("web", "")
 	hello := "hello from " + m.ID + "\n"
@@ -358,6 +372,7 @@ func TestIntegrationProxy(t *testing.T) {
 // machine, and the machine suspends itself through it and is woken by the next
 // request. A suspension leaves the socket given; a restart does not.
 func TestIntegrationFlyAPI(t *testing.T) {
+	needsLinux(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	dc, image := dockerClient(t), itImage+"-root"
@@ -423,6 +438,7 @@ func TestIntegrationFlyAPI(t *testing.T) {
 // TestIntegrationAutostop: a machine without traffic is suspended by the
 // autostop pass, and woken again by a request.
 func TestIntegrationAutostop(t *testing.T) {
+	needsLinux(t)
 	s := startStack(t, 2*time.Second)
 	m := s.app("idle", `, "autostop": "suspend", "autostart": true, "min_machines_running": 0`)
 	if code, _ := s.via("idle", "/"); code != 200 {

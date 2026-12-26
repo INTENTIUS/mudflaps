@@ -417,6 +417,10 @@ tag so that `go test ./...` does not need Docker:
 just test-docker   # go test -tags docker -count=1 -run Integration ./internal/backend/docker/ ./internal/server/
 ```
 
+They use the daemon at `MUDFLAPS_DOCKER_HOST` or `DOCKER_HOST`, and CI runs them on
+Linux. Where Docker runs in a virtual machine (macOS, Windows) three of them are
+skipped: those of the proxy, autostop and `/.fly/api`.
+
 They build their workload image `FROM scratch` from
 `internal/backend/docker/testdata/machine`, running as `1000:1000` (nothing is
 pulled), use a namespace of their own, and fail if any container, network or
