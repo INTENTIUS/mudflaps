@@ -193,9 +193,31 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `start` boots it.
 - `GET …/wait?state=settled` waits for a resting state: `started`, `stopped`,
   `suspended` or `failed`. A `created` machine is not settled yet.
+- OIDC tokens: `POST /v1/tokens/oidc` on a docker machine's `/.fly/api` answers a
+  JWT that names the machine, with Fly's claims, for the `aud` asked for.
+  mudflaps is its issuer, at `-oidc-issuer` (`MUDFLAPS_OIDC_ISSUER`), and serves
+  each organization's discovery document and keys under
+  `/_mudflaps/oidc/<org>/`. `-oidc-key` (`MUDFLAPS_OIDC_KEY`) names a file with
+  the signing key; without it each run makes one (#82).
+- `GET /api/v1/apps/{app}/logs`, the route `fly logs` reads: the output of an
+  app's docker machines, or of one (`instance`), while they run and after they
+  have exited, until they are destroyed, in pages of 100 with `next_token` (#83).
+- Docker backend: without `-docker-host` or `MUDFLAPS_DOCKER_HOST` it uses
+  `DOCKER_HOST`, and refuses one that needs TLS.
+- Docker backend: `-docker-pull-timeout` (`MUDFLAPS_DOCKER_PULL_TIMEOUT`, 30
+  minutes) bounds an image pull; the machine then settles in `failed`.
+- The docs say how to run the docker backend on macOS, rootless Docker and
+  Podman.
 
 ### Changed
 
+- With the docker backend the API listens on `127.0.0.1:4280` unless `-addr` or
+  `MUDFLAPS_ADDR` says otherwise. The image sets `MUDFLAPS_ADDR=:4280`, and the
+  docs publish its ports on the host's localhost.
+- Creating an app whose name has anything but lowercase letters, digits and
+  dashes answers `422`.
+- The docker backend refuses a machine config with `containers` with `400`: it
+  runs one container per machine. It keeps `spot` and ignores it.
 - The `Dockerfile` pins its base images by digest, as the build arguments
   `BUILD_IMAGE` and `RUNTIME_IMAGE` (pass others to override them), and drops
   the `# syntax=` line, so a build fetches no Dockerfile frontend.
@@ -398,6 +420,15 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on Fly, but without the `restart starting` event of its policy, and with
   `restart_count` and the pauses starting over. As on Fly, the event is there
   and they go on.
+- mudflaps takes its ports before `-docker-clean` removes anything, so a start that
+  fails on a port in use leaves the namespace as it was.
+- Docker backend: the data directory carries a marker file, and mudflaps removes
+  only a directory that has it. Over one with other files it refuses to start.
+- Docker backend: a machine's container is found by its labels. A container of
+  someone else's with the same name is left alone, and the machine settles in
+  `failed`; it used to be removed.
+- Docker backend: `/.fly/api` sockets work with a data directory whose path is
+  longer than a Unix socket's may be, as the default one is on macOS.
 - Docker backend: an exit during a short restart of the daemon went unnoticed,
   and the machine read `started` with nothing running. Every started machine is
   now checked when the daemon's event stream opens again.
