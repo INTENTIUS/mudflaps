@@ -170,7 +170,7 @@ func (b *Backend) reboot(ctx context.Context, app, machineID string) error {
 	if err != nil || !m.AwaitingRestart() {
 		return nil
 	}
-	if err := b.removeContainer(ctx, b.containerName(app, machineID)); err != nil {
+	if _, err := b.removeMachine(ctx, app, machineID); err != nil {
 		b.rebootLater(app, machineID, b.cfg.PingInterval)
 		return err
 	}

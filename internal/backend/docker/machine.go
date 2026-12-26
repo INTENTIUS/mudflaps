@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -231,13 +232,20 @@ func (b *Backend) Start(app, machineID string) {
 // stopContainer stops a machine's container, if there is one, as how says; what
 // how leaves out is the container's own, set at its creation from
 // config.stop_config.
-func (b *Backend) stopContainer(ctx context.Context, name string, how flaps.StopOptions) error {
+func (b *Backend) stopContainer(ctx context.Context, app, machineID string, how flaps.StopOptions) error {
+	id, err := b.machineContainer(ctx, app, machineID)
+	if IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	var timeout *int
 	if how.Timeout > 0 {
 		secs := wholeSeconds(how.Timeout)
 		timeout = &secs
 	}
-	if err := b.client.StopContainer(ctx, name, how.Signal, timeout); err != nil && !IsNotFound(err) {
+	if err := b.client.StopContainer(ctx, id, how.Signal, timeout); err != nil && !IsNotFound(err) {
 		return err
 	}
 	return nil
@@ -247,7 +255,7 @@ func (b *Backend) stopContainer(ctx context.Context, name string, how flaps.Stop
 func (b *Backend) Stop(app, machineID string, how flaps.StopOptions) {
 	b.enqueue(app, machineID, "stop", func(ctx context.Context) error {
 		count := b.reboots.forget(machineKey(app, machineID))
-		if err := b.stopContainer(ctx, b.containerName(app, machineID), how); err != nil {
+		if err := b.stopContainer(ctx, app, machineID, how); err != nil {
 			b.settleFromContainer(ctx, app, machineID, flaps.EventStop)
 			return err
 		}
@@ -268,14 +276,13 @@ func (b *Backend) Restart(app, machineID string, how flaps.StopOptions) {
 		// As on Fly, a restart boots the machine afresh: the container is
 		// stopped and replaced, so the root filesystem is the image's again;
 		// the volumes keep their data.
-		name := b.containerName(app, machineID)
-		if err := b.stopContainer(ctx, name, how); err != nil {
+		if err := b.stopContainer(ctx, app, machineID, how); err != nil {
 			b.settleFromContainer(ctx, app, machineID, flaps.EventRestart)
 			return err
 		}
 		exit := b.requestedExit(ctx, app, machineID, count)
 		b.record(app, machineID, func(m *flaps.Machine) { m.AddRequestedExit(exit) })
-		if err := b.removeContainer(ctx, name); err != nil {
+		if _, err := b.removeMachine(ctx, app, machineID); err != nil {
 			b.settleFromContainer(ctx, app, machineID, flaps.EventRestart)
 			return err
 		}
@@ -289,7 +296,11 @@ func (b *Backend) Restart(app, machineID string, how flaps.StopOptions) {
 // Suspend pauses the container (docker pause); Start resumes it.
 func (b *Backend) Suspend(app, machineID string) {
 	b.enqueue(app, machineID, "suspend", func(ctx context.Context) error {
-		if err := b.client.PauseContainer(ctx, b.containerName(app, machineID)); err != nil {
+		id, err := b.machineContainer(ctx, app, machineID)
+		if err == nil {
+			err = b.client.PauseContainer(ctx, id)
+		}
+		if err != nil {
 			b.reboots.forget(machineKey(app, machineID))
 			b.settleFromContainer(ctx, app, machineID, flaps.EventSuspension)
 			return err
@@ -308,11 +319,10 @@ func (b *Backend) Suspend(app, machineID string) {
 func (b *Backend) Update(app, machineID string, launch bool) {
 	b.enqueue(app, machineID, "update", func(ctx context.Context) error {
 		b.reboots.forget(machineKey(app, machineID))
-		name := b.containerName(app, machineID)
-		if err := b.client.StopContainer(ctx, name, "", nil); err != nil && !IsNotFound(err) {
+		if err := b.stopContainer(ctx, app, machineID, flaps.StopOptions{}); err != nil {
 			b.log.Warn("docker update: stop of the old container failed", "app", app, "machine", machineID, "err", err)
 		}
-		if err := b.removeContainer(ctx, name); err != nil {
+		if _, err := b.removeMachine(ctx, app, machineID); err != nil {
 			b.settle(app, machineID, flaps.StateFailed, flaps.EventUpdate)
 			return err
 		}
@@ -329,7 +339,7 @@ func (b *Backend) Update(app, machineID string, launch bool) {
 func (b *Backend) Destroy(app, machineID string) {
 	b.enqueue(app, machineID, "destroy", func(ctx context.Context) error {
 		b.reboots.forget(machineKey(app, machineID))
-		if err := b.removeContainer(ctx, b.containerName(app, machineID)); err != nil {
+		if _, err := b.removeMachine(ctx, app, machineID); err != nil {
 			return err
 		}
 		if b.api != nil {
@@ -394,8 +404,13 @@ func (b *Backend) bootContainer(ctx context.Context, app string, m flaps.Machine
 	cid, err := b.createContainer(ctx, app, volumes, plan.name, plan.spec)
 	if IsConflict(err) {
 		// A container of this machine survived an earlier attempt: replace it.
-		if err := b.removeContainer(ctx, plan.name); err != nil {
-			return err
+		// One that only has its name is not mudflaps' to remove.
+		removed, rerr := b.removeMachine(ctx, app, m.ID)
+		if rerr != nil {
+			return rerr
+		}
+		if _, gone := b.client.InspectContainer(ctx, plan.name); removed == 0 && !IsNotFound(gone) {
+			return fmt.Errorf("a container that is not this machine's has the name %s: %w", plan.name, err)
 		}
 		cid, err = b.createContainer(ctx, app, volumes, plan.name, plan.spec)
 	}
@@ -438,6 +453,45 @@ func (b *Backend) removeVolume(ctx context.Context, name string, force bool) err
 	b.volumes.Lock()
 	defer b.volumes.Unlock()
 	return b.client.RemoveVolume(ctx, name, force)
+}
+
+// isMachine reports whether labels are those of a machine's container: a name
+// alone does not tell, since anyone can give a container that name.
+func (b *Backend) isMachine(labels map[string]string, app, machineID string) bool {
+	return labels[LabelNamespace] == b.cfg.Namespace && labels[LabelApp] == app && labels[LabelMachine] == machineID
+}
+
+// noContainer is the error of a machine without a container (see IsNotFound).
+func noContainer(app, machineID string) error {
+	return &APIError{StatusCode: http.StatusNotFound, Message: "no container of machine " + machineKey(app, machineID)}
+}
+
+// machineContainer finds a machine's container by its labels and returns its
+// ID; without one the error is a 404.
+func (b *Backend) machineContainer(ctx context.Context, app, machineID string) (string, error) {
+	cs, err := b.client.ListContainers(ctx, b.filter(LabelApp, app, LabelMachine, machineID))
+	if err != nil {
+		return "", err
+	}
+	if len(cs) == 0 {
+		return "", noContainer(app, machineID)
+	}
+	return cs[0].ID, nil
+}
+
+// removeMachine removes the containers that carry a machine's labels, forcibly
+// (see removeContainer), and returns how many there were.
+func (b *Backend) removeMachine(ctx context.Context, app, machineID string) (int, error) {
+	cs, err := b.client.ListContainers(ctx, b.filter(LabelApp, app, LabelMachine, machineID))
+	if err != nil {
+		return 0, err
+	}
+	for _, c := range cs {
+		if err := b.removeContainer(ctx, c.ID); err != nil {
+			return 0, err
+		}
+	}
+	return len(cs), nil
 }
 
 // removeContainer removes a container forcibly. When the daemon is already
@@ -486,7 +540,11 @@ func (b *Backend) Exec(ctx context.Context, app, machineID string, req flaps.Mac
 	defer cancel()
 	// Fly runs the command as root in /, with HOME=/, whatever the image's
 	// USER and WORKDIR.
-	execID, err := b.client.ExecCreate(ctx, b.containerName(app, machineID), ExecConfig{Cmd: cmd, WorkingDir: "/", User: "0", Env: []string{"HOME=/"}})
+	id, err := b.machineContainer(ctx, app, machineID)
+	if err != nil {
+		return flaps.ExecResponse{}, err
+	}
+	execID, err := b.client.ExecCreate(ctx, id, ExecConfig{Cmd: cmd, WorkingDir: "/", User: "0", Env: []string{"HOME=/"}})
 	if err != nil {
 		return flaps.ExecResponse{}, err
 	}
@@ -521,12 +579,20 @@ func execNotFound(stdout []byte) bool {
 
 // Signal sends the signal to the container's main process.
 func (b *Backend) Signal(ctx context.Context, app, machineID, signal string) error {
-	return b.client.KillContainer(ctx, b.containerName(app, machineID), signal)
+	id, err := b.machineContainer(ctx, app, machineID)
+	if err != nil {
+		return err
+	}
+	return b.client.KillContainer(ctx, id, signal)
 }
 
 // Ps lists the container's processes from docker top.
 func (b *Backend) Ps(ctx context.Context, app, machineID string) ([]flaps.ProcessStat, error) {
-	top, err := b.client.TopContainer(ctx, b.containerName(app, machineID), "-o pid,rss,args")
+	id, err := b.machineContainer(ctx, app, machineID)
+	if err != nil {
+		return nil, err
+	}
+	top, err := b.client.TopContainer(ctx, id, "-o pid,rss,args")
 	if err != nil {
 		return nil, err
 	}

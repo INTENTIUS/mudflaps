@@ -57,7 +57,9 @@ Every resource mudflaps creates carries the namespace label, and mudflaps only
 ever lists, changes or removes resources with that label: containers, networks
 and volumes of other tools, or of another mudflaps with another namespace, are
 never touched. To run several instances against one daemon, give each its own
-namespace **and** its own prefix (names must not collide either).
+namespace **and** its own prefix (names must not collide either). A machine whose
+container name is taken by a container without its labels settles in `failed`,
+and that container stays as it is.
 
 `MUDFLAPS_DOCKER_LABELS` adds labels of your own to everything mudflaps creates
 — say, the label your other tooling cleans up by. The `mudflaps.*` keys are

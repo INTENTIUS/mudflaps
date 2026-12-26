@@ -160,9 +160,12 @@ func (b *Backend) recheck(ctx context.Context) {
 }
 
 // inspectMachine inspects a machine's container and reports what that says
-// about its host.
+// about its host. A container that only has its name counts as none.
 func (b *Backend) inspectMachine(ctx context.Context, app, machineID string) (ContainerInspect, error) {
 	in, err := b.client.InspectContainer(ctx, b.containerName(app, machineID))
+	if err == nil && !b.isMachine(in.Config.Labels, app, machineID) {
+		in, err = ContainerInspect{}, noContainer(app, machineID)
+	}
 	b.observe(hostRef{app: app, id: machineID}, err)
 	return in, err
 }

@@ -626,3 +626,46 @@ func TestCheckConfig(t *testing.T) {
 		}
 	}
 }
+
+// TestContainerNameTaken: a container that has a machine's name but not its
+// labels is not mudflaps': the machine fails, and nothing done to it reaches
+// that container. One with the labels is left from an earlier attempt, and is
+// replaced.
+func TestContainerNameTaken(t *testing.T) {
+	fd := newFakeDaemon(t)
+	fd.images["app:1"] = true
+	b, st := openBackend(t, fd)
+	cl := fd.client()
+	const name = "mf-demo-m1"
+	foreign, _ := cl.CreateContainer(t.Context(), name, "", ContainerSpec{Image: "app:1", Labels: map[string]string{LabelNamespace: "other", LabelApp: "demo", LabelMachine: "m1"}})
+	_ = cl.StartContainer(t.Context(), foreign)
+
+	newMachine(t, st, "m1", `{"image": "app:1"}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateFailed)
+	if err := b.Signal(t.Context(), "demo", "m1", "SIGKILL"); !IsNotFound(err) {
+		t.Errorf("Signal = %v, want no container", err)
+	}
+	setState(t, st, "m1", flaps.StateStopping)
+	b.Stop("demo", "m1", flaps.StopOptions{})
+	waitState(t, st, "m1", flaps.StateStopped)
+	setState(t, st, "m1", flaps.StateStarting)
+	b.Restart("demo", "m1", flaps.StopOptions{})
+	waitState(t, st, "m1", flaps.StateFailed)
+	setState(t, st, "m1", flaps.StateDestroying)
+	b.Destroy("demo", "m1")
+	if err := b.jobs.flush(t.Context(), machineKey("demo", "m1")); err != nil {
+		t.Fatal(err)
+	}
+	if c := fd.container(name); c == nil || c.ID != foreign || !c.State.Running || len(c.Signals)+len(c.Stops) != 0 {
+		t.Fatalf("the container of someone else = %+v, want it untouched", c)
+	}
+
+	newMachine(t, st, "m2", `{"image": "app:1"}`, flaps.StateCreating)
+	left, _ := cl.CreateContainer(t.Context(), "mf-demo-m2", "", ContainerSpec{Image: "app:1", Labels: b.labels(LabelApp, "demo", LabelMachine, "m2")})
+	b.Create("demo", "m2")
+	waitState(t, st, "m2", flaps.StateStarted)
+	if c := fd.container("mf-demo-m2"); c == nil || c.ID == left {
+		t.Fatalf("the machine's container = %+v, want the one left behind replaced", c)
+	}
+}
