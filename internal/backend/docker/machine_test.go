@@ -606,3 +606,23 @@ func TestStartWhileReplaced(t *testing.T) {
 		t.Fatalf("image = %s, want the update's", got)
 	}
 }
+
+// TestCheckConfig: only a config with containers is refused.
+func TestCheckConfig(t *testing.T) {
+	b := &Backend{}
+	for raw, ok := range map[string]bool{
+		`{"image": "app:1", "spot": {"max_price_fraction": 0.5}}`:                    true,
+		`{"image": "app:1", "containers": null}`:                                     true,
+		`{"image": "app:1", "containers": []}`:                                       true,
+		`{"image": "app:1", "containers": [{"name": "side", "image": "side:1"}]}`:    false,
+		`{"image": "app:1", "containers": {"name": "not a list", "image": "app:1"}}`: false,
+	} {
+		var cfg flaps.MachineConfig
+		if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+			t.Fatal(err)
+		}
+		if err := b.CheckConfig(&cfg); (err == nil) != ok {
+			t.Errorf("CheckConfig(%s) = %v, want it taken: %t", raw, err, ok)
+		}
+	}
+}

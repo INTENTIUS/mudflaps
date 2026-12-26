@@ -392,8 +392,12 @@ connect: permission denied`.
     mudflaps joins every app's network, so the machines it runs can reach its
     API too.
 
-## Not modeled yet
+## Not modeled
 
+- `config.containers`: a create or an update with containers answers `400`, since
+  a machine is one container here and runs `config.image`.
+- `config.spot`, the price limit of a spot machine, is kept and read back, and
+  changes nothing: the machine is never preempted.
 - Ports in `services` are not published on the host: traffic comes in through
   the [proxy](proxy.md), HTTP only.
 - `private_ip` is mudflaps' address in the app's `network_cidr`, not the

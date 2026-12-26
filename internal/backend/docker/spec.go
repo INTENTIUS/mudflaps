@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"path"
@@ -51,6 +52,23 @@ type fileConfig struct {
 type stopConfig struct {
 	Signal  string `json:"signal"`
 	Timeout string `json:"timeout"`
+}
+
+// CheckConfig refuses a config with containers: a machine is one container here,
+// and running config.image alone would pass for running them.
+func (b *Backend) CheckConfig(cfg *flaps.MachineConfig) error {
+	raw, ok := cfg.Extra["containers"]
+	if !ok {
+		return nil
+	}
+	var containers []json.RawMessage
+	if err := json.Unmarshal(raw, &containers); err != nil {
+		return fmt.Errorf("config.containers: %w", err)
+	}
+	if len(containers) > 0 {
+		return errors.New("config.containers is not supported by the docker backend, which runs config.image alone")
+	}
+	return nil
 }
 
 // plan turns a machine into the container that runs it. secrets are the app's

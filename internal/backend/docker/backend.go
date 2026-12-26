@@ -20,8 +20,9 @@ import (
 )
 
 var (
-	_ backend.Backend   = (*Backend)(nil)
-	_ backend.Addresser = (*Backend)(nil)
+	_ backend.Backend       = (*Backend)(nil)
+	_ backend.Addresser     = (*Backend)(nil)
+	_ backend.ConfigChecker = (*Backend)(nil)
 )
 
 // Config configures the docker backend.

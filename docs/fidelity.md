@@ -211,6 +211,10 @@ later — is kept verbatim on the object it belongs to and written back
 unchanged by create, get, list and update. An update replaces the whole config,
 as on Fly.
 
+The memory backend keeps every member, whatever it says. The docker backend
+refuses `containers` with `400` and ignores `spot` (see
+[the docker backend](docker-backend.md#not-modeled)).
+
 A create whose `image` is empty answers `400` with `config.image required`, as
 on Fly (measured 2026-12-22), and so does one without `image` or `config`. An
 update without an image is taken: what Fly does with it has not been measured.

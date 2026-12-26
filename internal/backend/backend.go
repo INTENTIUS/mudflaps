@@ -59,6 +59,13 @@ type APIServer interface {
 	SetAPIHandler(h http.Handler)
 }
 
+// ConfigChecker is implemented by backends that cannot run every machine config.
+// The server asks before it records a create or an update, and answers 400 with
+// the error.
+type ConfigChecker interface {
+	CheckConfig(cfg *flaps.MachineConfig) error
+}
+
 // Snapshotter is implemented by backends whose volumes hold real data. The
 // server keeps the snapshots' records and expiry in the store; the backend
 // keeps their bytes. Without it, a snapshot is a record only (the memory

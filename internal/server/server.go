@@ -572,6 +572,9 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusBadRequest, "config.image required")
 		return
 	}
+	if s.rejectConfig(w, req.Config) {
+		return
+	}
 	// What Fly does with a create that asks for secrets still to come has not
 	// been measured: it is refused.
 	if _, refusal := s.secretsDue(app, req.MinSecretsVersion); s.handleFailedPrecondition(w, refusal) {
@@ -735,6 +738,9 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	var req flaps.CreateMachineRequest
 	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if s.rejectConfig(w, req.Config) {
 		return
 	}
 	secretsIn, noSecrets := s.secretsDue(app, req.MinSecretsVersion)
@@ -1626,6 +1632,20 @@ func (s *Server) notImplemented(w http.ResponseWriter, r *http.Request) {
 func (s *Server) rejectIfLeased(w http.ResponseWriter, r *http.Request, app, mID string) bool {
 	if err := s.leases.Check(leaseKey(app, mID), r.Header.Get(LeaseNonceHeader)); errors.Is(err, lease.ErrConflict) {
 		s.writeError(w, http.StatusConflict, "machine is leased; supply the "+LeaseNonceHeader+" header")
+		return true
+	}
+	return false
+}
+
+// rejectConfig returns true (and has written a 400) when the backend cannot run
+// a machine with cfg.
+func (s *Server) rejectConfig(w http.ResponseWriter, cfg *flaps.MachineConfig) bool {
+	c, ok := s.backend.(backend.ConfigChecker)
+	if !ok || cfg == nil {
+		return false
+	}
+	if err := c.CheckConfig(cfg); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
 		return true
 	}
 	return false
