@@ -59,7 +59,10 @@ func (b *Backend) SnapshotVolume(ctx context.Context, app string, v flaps.Volume
 	if err != nil {
 		return 0, "", err
 	}
-	dir := filepath.Join(b.dataRoot, "snapshots", app)
+	dir, err := pathInside(filepath.Join(b.dataRoot, "snapshots"), app)
+	if err != nil {
+		return 0, "", err
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return 0, "", err
 	}
@@ -267,7 +270,9 @@ func (b *Backend) forgetApp(app string) {
 		}
 	}
 	b.snaps.mu.Unlock()
-	_ = os.RemoveAll(filepath.Join(b.dataRoot, "snapshots", app))
+	if dir, err := pathInside(filepath.Join(b.dataRoot, "snapshots"), app); err == nil {
+		_ = os.RemoveAll(dir)
+	}
 }
 
 // forgetSnapshots stops every expiry timer; Close then removes the archives

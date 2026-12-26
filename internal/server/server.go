@@ -509,6 +509,10 @@ func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusCreated, app)
 		return
 	}
+	if !flaps.ValidAppName(name) {
+		s.writeError(w, http.StatusUnprocessableEntity, flaps.InvalidNameMessage)
+		return
+	}
 	network := req.Network
 	if network == "" {
 		network = "default"

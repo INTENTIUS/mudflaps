@@ -103,13 +103,16 @@ func (a *flyAPI) mount(app, machineID string) Mount {
 // back, since its owner may no longer be mudflaps' own user.
 func (a *flyAPI) open(app, machineID string) error {
 	key := app + "/" + machineID
+	dir, err := pathInside(a.root, machineDir(app, machineID))
+	if err != nil {
+		return fmt.Errorf("/.fly/api: %w", err)
+	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if s, ok := a.sockets[key]; ok {
 		_ = s.srv.Close()
 		delete(a.sockets, key)
 	}
-	dir := filepath.Join(a.root, machineDir(app, machineID))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}

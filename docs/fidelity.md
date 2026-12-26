@@ -388,6 +388,12 @@ accepted), `org_slug`, `network` and `enable_subdomains`. The network is kept
 on the app (`default` when omitted); `enable_subdomains` is accepted but no
 wildcard certificate is modeled.
 
+An app's name holds lowercase letters, digits and hyphens, starts and ends with a
+letter or a digit, and is at most 63 characters long, since it is a label of the
+app's hostname. Any other name answers `422` with `Name may only contain numbers,
+lowercase letters and dashes`, the message Fly's own clients show. The length and
+the place of the hyphens follow DNS and have not been measured on Fly.
+
 An `idempotency_key` makes a retry safe: a second create with the same key and
 the same name, or with no name at all, answers `201` with the app the first
 request created. The same key with a different name is rejected (`422`).
