@@ -4,7 +4,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,13 +17,11 @@ import (
 	"time"
 
 	"github.com/intentius/mudflaps/internal/backend"
-	"github.com/intentius/mudflaps/internal/backend/docker"
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/lease"
 	"github.com/intentius/mudflaps/internal/machine"
-	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -118,19 +115,16 @@ type Options struct {
 	// then the new version takes over and is replaced as usual. Zero (the
 	// default) swaps the version within the update request.
 	UpdatePromoteDelay time.Duration
-	// Backend names what realizes machines, volumes and apps (see
-	// BackendNames); empty selects backend.Memory. Delays only applies to the
-	// memory backend, Docker only to the docker backend.
-	Backend string
-	Docker  docker.Config
+	// Backend opens what realizes machines, volumes and apps, on the server's
+	// store and clock; nil is the memory backend, the only one Delays applies
+	// to. BackendName is the name the health endpoint reports for it.
+	Backend     BackendOpener
+	BackendName string
 	// VolumeDestroyDelay keeps a deleted volume readable, as Fly does: a GET
 	// reads waiting_for_detach (the list scheduling_destroy) for this long,
 	// then pending_destroy, until it is forgotten a day after the delete, and
 	// a second delete answers it again. Zero (the default) forgets it at once.
 	VolumeDestroyDelay time.Duration
-	// Proxy turns on mudflaps' Fly Proxy when Proxy.Addr is set; it needs a
-	// backend that runs machines (docker).
-	Proxy proxy.Config
 	// SnapshotDelay shows a volume snapshot as Fly's list does while it is
 	// taken: waiting, then running, and created only this long after the
 	// request (see snapshotPhases). Zero (the default) lists it created at
@@ -166,24 +160,19 @@ type Server struct {
 	leases      *lease.Manager
 	backend     backend.Backend
 	backendName string
-	proxy       *proxy.Proxy
 	leaseTTL    time.Duration
 	// delays are the ones Options sets for every app (see delay).
 	delays store.Delays
 	mux    *http.ServeMux
 }
 
-// backendNames lists the backends Open accepts, the default first.
-var backendNames = []string{backend.Memory, backend.Docker}
-
-// dockerOpenTimeout bounds connecting to the Docker daemon at startup.
-const dockerOpenTimeout = 15 * time.Second
-
-// BackendNames returns the names Options.Backend accepts, the default first.
-func BackendNames() []string { return slices.Clone(backendNames) }
+// BackendOpener opens a backend that settles machines in st. The server calls it
+// once its options are known to be valid, and closes the backend if it is an
+// io.Closer.
+type BackendOpener func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error)
 
 // Open constructs a Server, filling in sensible defaults for any zero option.
-// It fails if opts.Backend names no known backend.
+// It fails if an option is invalid or the backend does not open.
 func Open(opts Options) (*Server, error) {
 	opts = withDefaults(opts)
 	if opts.UpdatePromoteDelay < 0 {
@@ -208,35 +197,16 @@ func Open(opts Options) (*Server, error) {
 	if opts.SecretsWait < 0 {
 		return nil, fmt.Errorf("negative secrets wait %s", opts.SecretsWait)
 	}
-	var be backend.Backend
-	switch opts.Backend {
-	case backend.Memory:
-		be = machine.NewAdvancer(st, opts.Clock, opts.Delays, opts.Logger)
-	case backend.Docker:
-		ctx, cancel := context.WithTimeout(context.Background(), dockerOpenTimeout)
-		defer cancel()
-		d, err := docker.Open(ctx, opts.Docker, st, opts.Clock, opts.Logger)
-		if err != nil {
-			return nil, fmt.Errorf("docker backend: %w", err)
-		}
-		be = d
-	default:
-		return nil, fmt.Errorf("unknown backend %q (available: %s)", opts.Backend, strings.Join(backendNames, ", "))
-	}
 	if opts.VolumeDestroyDelay < 0 {
 		return nil, fmt.Errorf("negative volume destroy delay %s", opts.VolumeDestroyDelay)
+	}
+	be, err := opts.Backend(st, opts.Clock, opts.Logger)
+	if err != nil {
+		return nil, fmt.Errorf("%s backend: %w", opts.BackendName, err)
 	}
 	s := newServer(opts, st, be)
 	if api, ok := be.(backend.APIServer); ok {
 		api.SetAPIHandler(s.Handler())
-	}
-	if opts.Proxy.Addr != "" {
-		addr, ok := be.(backend.Addresser)
-		if !ok {
-			_ = s.Close()
-			return nil, fmt.Errorf("the proxy needs a backend that runs machines (such as %s); %s has nothing to forward to", backend.Docker, opts.Backend)
-		}
-		s.proxy = proxy.New(opts.Proxy, st, addr, s, opts.Clock, opts.Logger)
 	}
 	return s, nil
 }
@@ -303,9 +273,8 @@ func (s *Server) StopMachine(app, id string, suspend bool) error {
 	return nil
 }
 
-// Proxy returns mudflaps' Fly Proxy, or nil when it is off. The caller serves
-// it (Proxy.Serve) on Options.Proxy.Addr.
-func (s *Server) Proxy() *proxy.Proxy { return s.proxy }
+// Store returns the server's state, which mudflaps' Fly Proxy routes by.
+func (s *Server) Store() *store.Store { return s.store }
 
 // New is Open for options known to be valid, such as in tests: it panics if
 // Open fails.
@@ -327,7 +296,7 @@ func newServer(opts Options, st *store.Store, be backend.Backend) *Server {
 		store:       st,
 		leases:      lease.New(opts.Clock),
 		backend:     be,
-		backendName: opts.Backend,
+		backendName: opts.BackendName,
 		leaseTTL:    opts.LeaseTTL,
 		delays:      optionDelays(opts),
 	}
@@ -352,8 +321,12 @@ func withDefaults(opts Options) Options {
 	if opts.LeaseTTL <= 0 {
 		opts.LeaseTTL = lease.DefaultTTL
 	}
-	if opts.Backend == "" {
-		opts.Backend = backend.Memory
+	if opts.Backend == nil {
+		delays := opts.Delays
+		opts.Backend = func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error) {
+			return machine.NewAdvancer(st, clk, delays, log), nil
+		}
+		opts.BackendName = backend.Memory
 	}
 	return opts
 }

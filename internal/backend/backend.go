@@ -36,7 +36,7 @@ import (
 // rather than running it.
 var ErrExecNotFound = errors.New("exec request failed: No such file or directory (os error 2)")
 
-// The backends' names, for server.Options.Backend.
+// The backends' names, as the -backend flag takes them.
 const (
 	// Memory names the in-memory backend, the default.
 	Memory = "memory"

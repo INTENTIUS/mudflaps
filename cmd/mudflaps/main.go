@@ -20,8 +20,10 @@ import (
 
 	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/backend/docker"
+	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/server"
+	"github.com/intentius/mudflaps/internal/store"
 )
 
 // version is stamped at build time via -ldflags "-X main.version=...".
@@ -30,17 +32,28 @@ var version = "dev"
 // defaultAddr echoes Fly's internal flaps address (_api.internal:4280).
 const defaultAddr = ":4280"
 
+// backendNames lists the backends -backend accepts, the default first.
+var backendNames = []string{backend.Memory, backend.Docker}
+
+// dockerOpenTimeout bounds connecting to the Docker daemon at startup.
+const dockerOpenTimeout = 15 * time.Second
+
 func main() {
-	if err := run(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
 		slog.Error("mudflaps exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
+// run serves until ctx ends or something fails, configured by args and the
+// environment.
+func run(ctx context.Context, args []string) error {
+	flag := flag.NewFlagSet("mudflaps", flag.ExitOnError)
 	addr := flag.String("addr", envOr("MUDFLAPS_ADDR", defaultAddr), "address to listen on (host:port)")
 	backendName := flag.String("backend", envOr("MUDFLAPS_BACKEND", backend.Memory),
-		"machine backend: "+strings.Join(server.BackendNames(), ", "))
+		"machine backend: "+strings.Join(backendNames, ", "))
 	updatePromoteDelay := flag.Duration("update-promote-delay", envDuration("MUDFLAPS_UPDATE_PROMOTE_DELAY", 0),
 		"a machine update takes effect this long after it is accepted, as on Fly (0: within the request)")
 	dockerDefaults := docker.DefaultConfig()
@@ -93,7 +106,7 @@ func run() error {
 	secretsWait := flag.Duration("secrets-wait", envDuration("MUDFLAPS_SECRETS_WAIT", 0),
 		"a read of the secrets that asks for a min_version not reached yet is held this long before the 500, as on Fly (0: 500 at once)")
 	showVersion := flag.Bool("version", false, "print version and exit")
-	flag.Parse()
+	_ = flag.Parse(args) // exits on an error
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
@@ -127,34 +140,53 @@ func run() error {
 		}
 		settleDelay = &d
 	}
+	var openBackend server.BackendOpener
+	var machines backend.Addresser // how the proxy reaches machines, if they run
+	switch *backendName {
+	case backend.Memory: // the server's own
+	case backend.Docker:
+		openBackend = func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error) {
+			ctx, cancel := context.WithTimeout(ctx, dockerOpenTimeout)
+			defer cancel()
+			b, err := docker.Open(ctx, docker.Config{
+				Host:      *dockerHost,
+				Prefix:    *dockerPrefix,
+				Namespace: *dockerNamespace,
+				Platform:  *dockerPlatform,
+				Clean:     *dockerClean,
+
+				CleanOnExit:  *dockerCleanOnExit,
+				Self:         *dockerSelf,
+				DataDir:      *dataDir,
+				DataVolume:   *dataVolume,
+				PingInterval: *dockerPingInterval,
+				PingFailures: *dockerPingFailures,
+				HelperImage:  *dockerHelperImage,
+
+				SharedContainers: shared,
+				Labels:           labels,
+			}, st, clk, log)
+			if err != nil {
+				return nil, err
+			}
+			machines = b
+			return b, nil
+		}
+	default:
+		return fmt.Errorf("unknown backend %q (available: %s)", *backendName, strings.Join(backendNames, ", "))
+	}
+	if *proxyAddr != "" && openBackend == nil {
+		return fmt.Errorf("the proxy needs a backend that runs machines (such as %s); %s has nothing to forward to", backend.Docker, *backendName)
+	}
 	srv, err := server.Open(server.Options{
 		SnapshotDelay: *snapshotDelay,
 
-		Version: version,
-		Logger:  logger,
-		Backend: *backendName,
+		Version:     version,
+		Logger:      logger,
+		Backend:     openBackend,
+		BackendName: *backendName,
 
 		UpdatePromoteDelay: *updatePromoteDelay,
-
-		Docker: docker.Config{
-			Host:      *dockerHost,
-			Prefix:    *dockerPrefix,
-			Namespace: *dockerNamespace,
-			Platform:  *dockerPlatform,
-			Clean:     *dockerClean,
-
-			CleanOnExit:  *dockerCleanOnExit,
-			Self:         *dockerSelf,
-			DataDir:      *dataDir,
-			DataVolume:   *dataVolume,
-			PingInterval: *dockerPingInterval,
-			PingFailures: *dockerPingFailures,
-			HelperImage:  *dockerHelperImage,
-
-			SharedContainers: shared,
-			Labels:           labels,
-		},
-		Proxy: proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle, RefusedRetry: *proxyRefusedRetry},
 
 		VolumeDestroyDelay: *volumeDestroyDelay,
 
@@ -181,12 +213,11 @@ func run() error {
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
-
 	proxyDone := make(chan struct{})
 	close(proxyDone)
-	if p := srv.Proxy(); p != nil {
+	if *proxyAddr != "" {
+		p := proxy.New(proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle, RefusedRetry: *proxyRefusedRetry},
+			srv.Store(), machines, srv, nil, logger)
 		ln, err := net.Listen("tcp", *proxyAddr)
 		if err != nil {
 			_ = srv.Close()

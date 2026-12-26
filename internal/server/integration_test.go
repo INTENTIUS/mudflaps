@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -38,6 +39,7 @@ import (
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/proxy"
+	"github.com/intentius/mudflaps/internal/store"
 )
 
 var (
@@ -174,15 +176,20 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	if mutate != nil {
 		mutate(&cfg)
 	}
+	var machines backend.Addresser
 	srv, err := Open(Options{
-		Version: "itest",
-		Backend: backend.Docker,
-		Docker:  cfg,
-		Proxy:   proxy.Config{Addr: "127.0.0.1:0", Idle: idle, WakeTimeout: 30 * time.Second},
+		Version:     "itest",
+		BackendName: backend.Docker,
+		Backend: func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error) {
+			b, err := docker.Open(context.Background(), cfg, st, clk, log)
+			machines = b
+			return b, err
+		},
 	})
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
+	front := proxy.New(proxy.Config{Idle: idle, WakeTimeout: 30 * time.Second}, srv.Store(), machines, srv, nil, nil)
 	ts := httptest.NewServer(srv.Handler())
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -190,7 +197,7 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { _ = srv.Proxy().Serve(ctx, ln); close(done) }()
+	go func() { _ = front.Serve(ctx, ln); close(done) }()
 	s := &stack{harness: &harness{t: t, ts: ts}, srv: srv, proxy: "http://" + ln.Addr().String(), dataDir: cfg.DataDir}
 	t.Cleanup(func() {
 		for _, app := range []string{"web", "idle", "snap", "down", "skip", "race", "shared", "late", "crash", "self"} {

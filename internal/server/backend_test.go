@@ -4,7 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,11 +14,9 @@ import (
 	"time"
 
 	"github.com/intentius/mudflaps/internal/backend"
-	"github.com/intentius/mudflaps/internal/backend/docker"
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/machine"
-	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -161,39 +159,33 @@ func newRecordingHarnessOn(t *testing.T, st *store.Store) (*harness, *recordingB
 	return &harness{t: t, ts: ts, clk: clk}, rec
 }
 
-func TestOpenSelectsBackend(t *testing.T) {
-	for _, name := range []string{"", backend.Memory} {
-		s, err := Open(Options{Backend: name})
-		if err != nil {
-			t.Fatalf("Open(Backend: %q): %v", name, err)
-		}
-		if s.backendName != backend.Memory {
-			t.Fatalf("Open(Backend: %q) backend = %q, want memory", name, s.backendName)
-		}
+// TestOpenBackend: Open runs on the memory backend unless given another, and
+// fails, naming it, when that does not open or an option is invalid.
+func TestOpenBackend(t *testing.T) {
+	s, err := Open(Options{})
+	if err != nil || s.backendName != backend.Memory {
+		t.Fatalf("Open = %+v, %v; want the memory backend", s, err)
 	}
 
-	_, err := Open(Options{Backend: "nope"})
-	if err == nil || !strings.Contains(err.Error(), `"nope"`) || !strings.Contains(err.Error(), backend.Memory) {
-		t.Fatalf("Open(Backend: nope) err = %v, want an unknown-backend error listing memory", err)
+	opened := 0
+	opts := Options{BackendName: "broken", Backend: func(*store.Store, clock.Clock, *slog.Logger) (backend.Backend, error) {
+		opened++
+		return nil, errors.New("boom")
+	}}
+	if _, err := Open(opts); err == nil || err.Error() != "broken backend: boom" {
+		t.Fatalf("Open with a backend that does not open = %v", err)
+	}
+	opts.VolumeDestroyDelay = -1
+	if _, err := Open(opts); err == nil || opened != 1 {
+		t.Fatalf("Open with an invalid option = %v, backend opened %d times; want it not to be", err, opened)
 	}
 
 	defer func() {
 		if recover() == nil {
-			t.Fatal("New(Backend: nope) did not panic")
+			t.Fatal("New with a backend that does not open did not panic")
 		}
 	}()
-	New(Options{Backend: "nope"})
-}
-
-func TestBackendNames(t *testing.T) {
-	names := BackendNames()
-	if len(names) == 0 || names[0] != backend.Memory {
-		t.Fatalf("BackendNames() = %v, want memory first", names)
-	}
-	names[0] = "mutated"
-	if BackendNames()[0] != backend.Memory {
-		t.Fatal("BackendNames returned the package slice, not a copy")
-	}
+	New(opts)
 }
 
 func TestHealthReportsBackend(t *testing.T) {
@@ -344,36 +336,5 @@ func TestBackendFailuresAnswer500(t *testing.T) {
 	}
 	if code, _ := h.do(http.MethodGet, base, nil, nil); code != http.StatusOK {
 		t.Fatalf("GET machine after failed app delete = %d, want 200", code)
-	}
-}
-
-// TestOpenDockerNeedsADaemon: selecting the docker backend fails at once when
-// the daemon does not answer, so mudflaps exits instead of serving.
-func TestOpenDockerNeedsADaemon(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	_, err = Open(Options{Backend: backend.Docker, Docker: docker.Config{Host: "tcp://" + addr}})
-	if err == nil || !strings.Contains(err.Error(), "docker") {
-		t.Fatalf("Open(docker) without a daemon = %v, want a docker error", err)
-	}
-	if !slices.Contains(BackendNames(), backend.Docker) {
-		t.Fatalf("BackendNames() = %v, want docker listed", BackendNames())
-	}
-}
-
-// TestProxyNeedsAMachineBackend: the memory backend runs nothing the proxy
-// could forward to, so asking for the proxy with it fails at startup.
-func TestProxyNeedsAMachineBackend(t *testing.T) {
-	_, err := Open(Options{Proxy: proxy.Config{Addr: "127.0.0.1:0"}})
-	if err == nil || !strings.Contains(err.Error(), "proxy") {
-		t.Fatalf("Open(memory, proxy) = %v, want a proxy error", err)
-	}
-	s, err := Open(Options{})
-	if err != nil || s.Proxy() != nil {
-		t.Fatalf("Open without a proxy address: proxy %v, err %v; want none", s.Proxy(), err)
 	}
 }
