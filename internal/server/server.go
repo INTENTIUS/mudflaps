@@ -4,6 +4,7 @@
 package server
 
 import (
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -22,6 +23,7 @@ import (
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/lease"
 	"github.com/intentius/mudflaps/internal/machine"
+	"github.com/intentius/mudflaps/internal/oidc"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -80,13 +82,15 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/machines/{id}/signal",
 	"POST /v1/apps/{app}/machines/{id}/exec",
 	"GET /v1/apps/{app}/machines/{id}/ps",
+	"POST /v1/tokens/oidc",
 	"GET /v1/platform/regions",
 	"GET /v1/orgs/{org_slug}/machines",
 	"GET /v1/orgs/{org_slug}/volumes",
 }
 
-// controlPaths are mudflaps' own routes under /_mudflaps/: not part of the
-// Machines API, they inject conditions a client must handle.
+// controlPaths are mudflaps' own routes under /_mudflaps/, not part of the
+// Machines API: they inject conditions a client must handle, or stand in for
+// another of Fly's services.
 var controlPaths = []string{
 	"GET /_mudflaps/health",
 	"PUT /_mudflaps/apps/{app}/machines/{id}/host_status",
@@ -96,6 +100,8 @@ var controlPaths = []string{
 	"GET /_mudflaps/apps/{app}/delays",
 	"PUT /_mudflaps/apps/{app}/delays",
 	"DELETE /_mudflaps/apps/{app}/delays",
+	"GET /_mudflaps/oidc/{org}/.well-known/openid-configuration",
+	"GET /_mudflaps/oidc/{org}/.well-known/jwks",
 }
 
 // unimplementedPaths is empty: every documented Machines endpoint mudflaps
@@ -149,6 +155,12 @@ type Options struct {
 	// reached yet for up to this long before it gives up, as Fly does (29 s
 	// there). Zero (the default) gives up at once.
 	SecretsWait time.Duration
+	// OIDCIssuer is the URL the issuers of the machines' OIDC tokens are under,
+	// one per organization (default DefaultOIDCIssuer). Whoever verifies a token
+	// must reach OIDCPath of this server there. OIDCKey signs the tokens; nil
+	// makes one for this run.
+	OIDCIssuer string
+	OIDCKey    *rsa.PrivateKey
 }
 
 // Server holds the mudflaps state and serves the API.
@@ -160,6 +172,7 @@ type Server struct {
 	leases      *lease.Manager
 	backend     backend.Backend
 	backendName string
+	oidc        *oidc.Issuer
 	leaseTTL    time.Duration
 	// delays are the ones Options sets for every app (see delay).
 	delays store.Delays
@@ -200,11 +213,16 @@ func Open(opts Options) (*Server, error) {
 	if opts.VolumeDestroyDelay < 0 {
 		return nil, fmt.Errorf("negative volume destroy delay %s", opts.VolumeDestroyDelay)
 	}
+	issuer, err := oidc.New(opts.OIDCIssuer, opts.OIDCKey)
+	if err != nil {
+		return nil, err
+	}
 	be, err := opts.Backend(st, opts.Clock, opts.Logger)
 	if err != nil {
 		return nil, fmt.Errorf("%s backend: %w", opts.BackendName, err)
 	}
 	s := newServer(opts, st, be)
+	s.oidc = issuer
 	if api, ok := be.(backend.APIServer); ok {
 		api.SetAPIHandler(s.Handler())
 	}
@@ -321,6 +339,9 @@ func withDefaults(opts Options) Options {
 	if opts.LeaseTTL <= 0 {
 		opts.LeaseTTL = lease.DefaultTTL
 	}
+	if opts.OIDCIssuer == "" {
+		opts.OIDCIssuer = DefaultOIDCIssuer
+	}
 	if opts.Backend == nil {
 		delays := opts.Delays
 		opts.Backend = func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error) {
@@ -409,6 +430,10 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /v1/orgs/{org_slug}/volumes", s.orgVolumes)
 
 	mux.HandleFunc("GET /v1/platform/regions", s.platformRegions)
+
+	mux.HandleFunc("POST /v1/tokens/oidc", s.createOIDCToken)
+	mux.HandleFunc("GET "+OIDCPath+"/{org}/.well-known/openid-configuration", s.oidcDiscovery)
+	mux.HandleFunc("GET "+OIDCPath+"/{org}/.well-known/jwks", s.oidcKeys)
 
 	mux.HandleFunc("GET /_mudflaps/health", s.health)
 	mux.HandleFunc("PUT /_mudflaps/apps/{app}/machines/{id}/host_status", s.injectMachineHostStatus)

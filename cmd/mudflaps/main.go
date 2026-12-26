@@ -5,6 +5,7 @@ package main
 
 import (
 	"context"
+	"crypto/rsa"
 	"errors"
 	"flag"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/backend/docker"
 	"github.com/intentius/mudflaps/internal/clock"
+	"github.com/intentius/mudflaps/internal/oidc"
 	"github.com/intentius/mudflaps/internal/proxy"
 	"github.com/intentius/mudflaps/internal/server"
 	"github.com/intentius/mudflaps/internal/store"
@@ -124,6 +126,10 @@ func run(ctx context.Context, args []string) error {
 		"the secrets version, common to all apps, grows by this many a second on its own, as on Fly, and an update that asks for a version ahead waits for it (0: only when secrets change)")
 	secretsWait := flag.Duration("secrets-wait", envDuration("MUDFLAPS_SECRETS_WAIT", 0),
 		"a read of the secrets that asks for a min_version not reached yet is held this long before the 500, as on Fly (0: 500 at once)")
+	oidcIssuer := flag.String("oidc-issuer", os.Getenv("MUDFLAPS_OIDC_ISSUER"),
+		"URL the issuers of the machines' OIDC tokens are under, one per organization, where a verifier finds "+server.OIDCPath+" of this server (default http://localhost:<port>"+server.OIDCPath+")")
+	oidcKey := flag.String("oidc-key", os.Getenv("MUDFLAPS_OIDC_KEY"),
+		"file with the RSA private key, in PEM, that signs the OIDC tokens (default: a new one for each run)")
 	showVersion := flag.Bool("version", false, "print version and exit")
 	_ = flag.Parse(args) // exits on an error
 
@@ -160,6 +166,16 @@ func run(ctx context.Context, args []string) error {
 			return fmt.Errorf("created settle delay: %w", err)
 		}
 		settleDelay = &d
+	}
+	var signingKey *rsa.PrivateKey
+	if *oidcKey != "" {
+		data, err := os.ReadFile(*oidcKey)
+		if err == nil {
+			signingKey, err = oidc.ParseKey(data)
+		}
+		if err != nil {
+			return fmt.Errorf("OIDC key %s: %w", *oidcKey, err)
+		}
 	}
 	var openBackend server.BackendOpener
 	var machines backend.Addresser // how the proxy reaches machines, if they run
@@ -206,6 +222,10 @@ func run(ctx context.Context, args []string) error {
 		return err
 	}
 	defer func() { _ = apiListener.Close() }()
+	if *oidcIssuer == "" {
+		_, port, _ := net.SplitHostPort(apiListener.Addr().String())
+		*oidcIssuer = "http://localhost:" + port + server.OIDCPath
+	}
 	var proxyListener net.Listener
 	if *proxyAddr != "" {
 		if proxyListener, err = net.Listen("tcp", *proxyAddr); err != nil {
@@ -230,6 +250,9 @@ func run(ctx context.Context, args []string) error {
 
 		SecretsVersionRate: *secretsRate,
 		SecretsWait:        *secretsWait,
+
+		OIDCIssuer: *oidcIssuer,
+		OIDCKey:    signingKey,
 	})
 	if err != nil {
 		return err

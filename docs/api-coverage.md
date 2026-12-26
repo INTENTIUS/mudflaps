@@ -61,12 +61,15 @@ rather than a misleading success.
 | DELETE | `/v1/apps/{app}/certificates/{hostname}` | Delete a certificate (`204`). |
 | GET | `/v1/orgs/{org}/machines` | Machine overviews across the org's apps, oldest `updated_at` first (paged, `updated_after`). |
 | GET | `/v1/orgs/{org}/volumes` | Volumes across the org's apps, by ID (paged). |
+| POST | `/v1/tokens/oidc` | A machine's OIDC token, over its `/.fly/api` (docker backend). |
 | GET | `/v1/platform/regions` | List Fly regions (a static, representative set), with `deprecated`. |
 | GET | `/_mudflaps/health` | Version, backend and coverage report (mudflaps-only). |
 | PUT | `/_mudflaps/apps/{app}/machines/{id}/host_status` | Inject a machine's host status (mudflaps-only). |
 | DELETE | `/_mudflaps/apps/{app}/machines/{id}/host_status` | Withdraw it: back to what the backend observes (mudflaps-only). |
 | PUT | `/_mudflaps/apps/{app}/volumes/{vol}/host_status` | Inject a volume's host status (mudflaps-only). |
 | DELETE | `/_mudflaps/apps/{app}/volumes/{vol}/host_status` | Withdraw it (mudflaps-only). |
+| GET | `/_mudflaps/oidc/{org}/.well-known/openid-configuration` | Discovery document of an organization's OIDC issuer (mudflaps-only). |
+| GET | `/_mudflaps/oidc/{org}/.well-known/jwks` | The issuer's keys (mudflaps-only). |
 | GET | `/_mudflaps/apps/{app}/delays` | The delays set for one app (mudflaps-only). |
 | PUT | `/_mudflaps/apps/{app}/delays` | Set Fly's delays for one app, in place of those set before (mudflaps-only). |
 | DELETE | `/_mudflaps/apps/{app}/delays` | Withdraw them (mudflaps-only). |

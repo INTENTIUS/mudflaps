@@ -19,6 +19,7 @@
 //	machine pwd              print the working directory
 //	machine give UID         give /.fly/api to a user, as root
 //	machine flyapi PATH      GET path on /.fly/api, print "<status> <body>"
+//	machine token AUD        print the machine's OIDC token for an audience
 //	machine get URL          print the body of an HTTP GET (exit 1 unless 200)
 package main
 
@@ -78,6 +79,13 @@ func main() {
 			fail(err)
 		}
 		fmt.Print(out)
+	case args[0] == "token" && len(args) == 2:
+		resp, err := flyAPI.Post("http://flaps/v1/tokens/oidc", "application/json", strings.NewReader(`{"aud":"`+args[1]+`"}`))
+		if err != nil {
+			fail(err)
+		}
+		_, _ = io.Copy(os.Stdout, resp.Body)
+		_ = resp.Body.Close()
 	case args[0] == "pwd":
 		dir, err := os.Getwd()
 		if err != nil {

@@ -29,6 +29,8 @@ func TestRunRefusesToStart(t *testing.T) {
 	}{
 		{[]string{"-backend", "nope"}, `unknown backend "nope" (available: memory, docker)`},
 		{[]string{"-backend", "docker", "-docker-host", "tcp://" + deadAddr(t)}, "docker backend: docker daemon not reachable"},
+		{[]string{"-oidc-key", "main.go"}, "OIDC key main.go: no PEM block"},
+		{[]string{"-oidc-issuer", "nowhere"}, `OIDC issuer "nowhere"`},
 		{[]string{"-proxy-addr", "127.0.0.1:0"}, "the proxy needs a backend that runs machines"},
 	} {
 		err := run(t.Context(), append([]string{"-addr", "127.0.0.1:0"}, c.args...))

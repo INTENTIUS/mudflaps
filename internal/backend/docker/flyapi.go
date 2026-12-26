@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/flaps"
 )
 
@@ -180,7 +181,7 @@ func (a *flyAPI) closeAll() {
 
 // socketRoutes are the requests a machine may send over its socket, about itself
 // and its own app: those Fly answered there without a token (measured
-// 2026-12-22). Everything else is refused, also the two reads of secrets that
+// 2026-12-22), and its documented OIDC token. Everything else is refused, also the two reads of secrets that
 // Fly allows besides (measured 2026-12-23): a single one, and their values.
 var socketRoutes = []string{
 	"POST /v1/apps/{app}/machines/{id}/suspend",
@@ -188,7 +189,12 @@ var socketRoutes = []string{
 	"GET /v1/apps/{app}/machines/{id}/metadata",
 	"POST /v1/apps/{app}/machines/{id}/metadata/{key}",
 	"GET /v1/apps/{app}/secrets",
+	tokenRoute,
 }
+
+// tokenRoute names no app or machine: the token is that of the machine whose
+// socket the request comes over.
+const tokenRoute = "POST /v1/tokens/oidc"
 
 // scoped serves socketRoutes of the Machines API to one machine, and refuses
 // any other request as Fly does, before looking at it: with a 403.
@@ -203,7 +209,7 @@ func (a *flyAPI) scoped(app, machineID string) http.Handler {
 	for _, route := range socketRoutes {
 		mux.HandleFunc(route, func(w http.ResponseWriter, r *http.Request) {
 			id := r.PathValue("id") // "" on the app's own routes
-			if r.PathValue("app") != app || (id != "" && id != machineID) || r.URL.Query().Has("show_secrets") {
+			if (r.PathValue("app") != app && route != tokenRoute) || (id != "" && id != machineID) || r.URL.Query().Has("show_secrets") {
 				refuse(w, r)
 				return
 			}
@@ -214,7 +220,7 @@ func (a *flyAPI) scoped(app, machineID string) http.Handler {
 				http.Error(w, "the Machines API is not wired to /.fly/api", http.StatusServiceUnavailable)
 				return
 			}
-			h.ServeHTTP(w, r)
+			h.ServeHTTP(w, r.WithContext(backend.WithCallingMachine(r.Context(), app, machineID)))
 		})
 	}
 	return mux

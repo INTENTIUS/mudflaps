@@ -802,3 +802,11 @@ type ErrorResponse struct {
 	Error  string      `json:"error"`
 	Status ErrorStatus `json:"status,omitempty"`
 }
+
+// CreateOIDCTokenRequest is the optional body of POST /v1/tokens/oidc.
+type CreateOIDCTokenRequest struct {
+	// Audience is the token's aud claim; https://fly.io/<org-slug> when empty.
+	Audience string `json:"aud"`
+	// AWSPrincipalTags adds the claims AWS reads as principal tags.
+	AWSPrincipalTags bool `json:"aws_principal_tags"`
+}

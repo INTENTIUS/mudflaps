@@ -271,13 +271,14 @@ at `/.fly` in the machine:
 ### What it serves
 
 Whoever has the socket can send only requests that Fly accepted there (measured
-2026-12-22 and 2026-12-23):
+2026-12-22 and 2026-12-23) or documents, as it does the token:
 
 | Request | About |
 |---|---|
 | `POST …/machines/{id}/suspend`, `POST …/machines/{id}/stop` | the machine itself |
 | `GET …/machines/{id}/metadata`, `POST …/machines/{id}/metadata/{key}` | the machine itself |
 | `GET …/secrets` | its own app |
+| `POST /v1/tokens/oidc` | the machine itself: [its OIDC token](#oidc-tokens) |
 
 Everything else answers `403` with `{"error":"unauthorized"}`, before the request
 is looked at. These refusals were measured on Fly:
@@ -295,6 +296,29 @@ values of the app's secrets with `show_secrets=true`. mudflaps refuses both.
 The others are mudflaps' choice, to refuse what Fly has not been seen to accept:
 `start` and `restart`, deleting a metadata key, another machine of the same app,
 and any route not named here.
+
+### OIDC tokens
+
+A machine asks for a token that names it, for the audience it gives, and gets the
+JWT as plain text:
+
+```sh
+curl --unix-socket /.fly/api -X POST http://localhost/v1/tokens/oidc \
+  --data '{"aud":"sts.amazonaws.com"}'
+```
+
+mudflaps is also the token's issuer. Each organization has its own issuer URL,
+`<issuer>/<org slug>`, where a verifier finds
+`/.well-known/openid-configuration` and, through it, the keys. mudflaps serves
+them under `/_mudflaps/oidc/<org slug>/` on the API's port.
+
+| Flag | Environment | Default | Meaning |
+| --- | --- | --- | --- |
+| `-oidc-issuer` | `MUDFLAPS_OIDC_ISSUER` | `http://localhost:<port>/_mudflaps/oidc` | What comes before the organization in the tokens' `iss`. A verifier that reaches mudflaps by another name needs that name here. |
+| `-oidc-key` | `MUDFLAPS_OIDC_KEY` | a new key for each run | File with the RSA private key (PEM, PKCS #1 or #8, 2048 bits or more) that signs the tokens. |
+
+`openssl genrsa -out key.pem 2048` makes a key that several runs can share. The
+claims, and what differs from Fly, are in [fidelity](fidelity.md#oidc-tokens).
 
 ## Host status
 

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/store"
 )
@@ -73,6 +74,9 @@ func TestFlyAPISocket(t *testing.T) {
 		t.Fatalf("no handler yet = %d, want 503", code)
 	}
 	b.SetAPIHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if app, id, ok := backend.CallingMachine(r.Context()); !ok || app != "demo" || id != "m1" {
+			t.Errorf("%s comes from %s/%s, want the socket's machine", r.URL.Path, app, id)
+		}
 		_, _ = io.WriteString(w, "api:"+r.Method+" "+r.URL.RequestURI())
 	}))
 	for _, ok := range []string{
@@ -81,6 +85,7 @@ func TestFlyAPISocket(t *testing.T) {
 		"GET /v1/apps/demo/machines/m1/metadata",
 		"POST /v1/apps/demo/machines/m1/metadata/role",
 		"GET /v1/apps/demo/secrets",
+		"POST /v1/tokens/oidc",
 	} {
 		method, path, _ := strings.Cut(ok, " ")
 		if code, body := socketDo(t, sock, method, path); code != http.StatusOK || body != "api:"+ok {
@@ -121,6 +126,8 @@ func TestFlyAPISocket(t *testing.T) {
 		"DELETE /v1/apps/demo",
 		"GET /v1/apps",
 		"GET /v1/orgs/personal/machines",
+		"GET /v1/tokens/oidc",
+		"POST /v1/tokens/kms",
 		"GET /_mudflaps/apps/demo/delays",
 		// An allowed path with another method, app or tail.
 		"GET /v1/apps/demo/machines/m1/suspend",

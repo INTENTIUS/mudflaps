@@ -181,8 +181,10 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	if mutate != nil {
 		mutate(&cfg)
 	}
+	ts := httptest.NewUnstartedServer(nil)
 	var machines backend.Addresser
 	srv, err := Open(Options{
+		OIDCIssuer:  "http://" + ts.Listener.Addr().String() + OIDCPath,
 		Version:     "itest",
 		BackendName: backend.Docker,
 		Backend: func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error) {
@@ -197,7 +199,8 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	// A machine reads started once its container runs, before its process listens:
 	// the proxy tries it again for a while.
 	front := proxy.New(proxy.Config{Idle: idle, WakeTimeout: 30 * time.Second, RefusedRetry: 30 * time.Second}, srv.Store(), machines, srv, nil, nil)
-	ts := httptest.NewServer(srv.Handler())
+	ts.Config.Handler = srv.Handler()
+	ts.Start()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -408,6 +411,12 @@ func TestIntegrationFlyAPI(t *testing.T) {
 	refused("at first")
 	if out := s.exec("self", m.ID, "flyapi", own+"/metadata"); out != "200 {}\n" {
 		t.Fatalf("/.fly/api for the machine's root = %q, want it served", out)
+	}
+
+	// The OIDC token it gets there names the machine, and verifies.
+	claims := verifyToken(t, s.ts.URL+OIDCPath+"/personal", s.exec("self", m.ID, "token", "sts.amazonaws.com"))
+	if claims["aud"] != "sts.amazonaws.com" || claims["sub"] != "personal:self:"+m.Name || claims["machine_id"] != m.ID {
+		t.Fatalf("OIDC token's claims = %v", claims)
 	}
 
 	s.exec("self", m.ID, "give", user)

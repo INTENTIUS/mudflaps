@@ -559,6 +559,37 @@ the secrets of its own moment, not those of the start that follows, and an
 update that waits (`-update-promote-delay`, or a `min_secrets_version` still to
 come) takes them when it is promoted.
 
+## OIDC tokens
+
+`POST /v1/tokens/oidc` on a machine's `/.fly/api` answers a JWT with the claims
+of [Fly's documented token](https://docs.fly.io/security/openid-connect): `sub` is
+`<org>:<app>:<machine name>`, `iss` the organization's issuer, `aud` the `aud` of
+the request or `https://fly.io/<org slug>`, and `app_id`, `app_name`, `org_id`,
+`org_name`, `machine_id`, `machine_name`, `machine_version`, `region`, `image`,
+`jti`, `iat`, `nbf` and `exp`, ten minutes after `iat` as in Fly's example. With
+`"aws_principal_tags": true` it adds the claims
+`https://aws.amazon.com/tags/principal_tags/<tag>` for `FlyAppName`, `FlyOrgSlug`,
+`FlyOrgId`, `FlyMachineName` and `FlyRegion`. The issuer's discovery document and
+keys have the members Fly's have (read at `https://oidc.fly.io` on 2026-12-25), and
+the signature is `RS256`.
+
+What differs from Fly:
+
+- the issuer is mudflaps, at `-oidc-issuer`, and not `https://oidc.fly.io`. AWS,
+  GCP and Azure fetch an issuer's keys over public HTTPS, so they verify a token
+  of mudflaps only if that URL is one they reach;
+- all organizations share one key, and it is a new one for each run unless
+  `-oidc-key` gives it;
+- `image` is the reference in the machine's config, where Fly's example names its
+  mirror. `image_digest` is there only if that reference pins the digest, and
+  Fly's `image_tag`, which its discovery document lists, is not;
+- the values of the principal tags are strings. Fly's have not been measured;
+- the token is served on `/.fly/api` only. Over the API's port, where Fly goes by
+  the caller's token, the request answers `403`;
+- `AWS_ROLE_ARN` does nothing. On Fly a machine with that variable finds a token
+  in a file, with `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_SESSION_NAME` set. Here
+  its entrypoint can do the same with the request above.
+
 ## Lists and pagination
 
 Every list answers in a stable order: apps, secrets and certificates by name,
