@@ -12,9 +12,11 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/server"
 )
 
@@ -33,6 +35,8 @@ func main() {
 
 func run() error {
 	addr := flag.String("addr", envOr("MUDFLAPS_ADDR", defaultAddr), "address to listen on (host:port)")
+	backendName := flag.String("backend", envOr("MUDFLAPS_BACKEND", backend.Memory),
+		"machine backend: "+strings.Join(server.BackendNames(), ", "))
 	showVersion := flag.Bool("version", false, "print version and exit")
 	flag.Parse()
 
@@ -44,7 +48,10 @@ func run() error {
 		return nil
 	}
 
-	srv := server.New(server.Options{Version: version, Logger: logger})
+	srv, err := server.Open(server.Options{Version: version, Logger: logger, Backend: *backendName})
+	if err != nil {
+		return err
+	}
 
 	// A cancellable base context is handed to every request. Cancelling it on
 	// shutdown unblocks in-flight long-polls (/wait), so Shutdown drains
@@ -67,6 +74,7 @@ func run() error {
 		logger.Info("mudflaps listening",
 			"addr", *addr,
 			"version", version,
+			"backend", *backendName,
 			"hint", "set FLY_FLAPS_BASE_URL=http://localhost"+portHint(*addr))
 		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err

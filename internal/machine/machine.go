@@ -3,6 +3,10 @@
 // and schedules the move to the resting state on the injected clock. In
 // production the delays are short real durations; in tests a fake clock fires
 // them on demand so transitions are instant and deterministic.
+//
+// The Advancer is the memory backend (see internal/backend): nothing runs
+// behind a machine, so lifecycle calls only move states, and exec, ps and
+// signal answer deterministically (memory.go).
 package machine
 
 import (
@@ -40,7 +44,8 @@ func DefaultDelays() Delays {
 	}
 }
 
-// Advancer schedules lifecycle transitions against a store.
+// Advancer schedules lifecycle transitions against a store. It implements
+// backend.Backend as the memory backend.
 type Advancer struct {
 	store  *store.Store
 	clk    clock.Clock

@@ -6,6 +6,149 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The default (`memory`) backend's HTTP answers change in this release. A client
+or test written against 0.5.0 can see different status codes, paths and body
+shapes, and requests that used to succeed can now be refused. The entries below
+list them.
+
+### Added
+
+- Machine backends. The machine lifecycle (create, start, stop, restart,
+  suspend, update, destroy), `exec`/`signal`/`ps`, volumes and apps now go
+  through a backend interface (`internal/backend`), so a backend that runs real
+  workloads can sit behind the same API. The existing in-memory state machine
+  is the `memory` backend and is the default. Select a
+  backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
+  startup. `/_mudflaps/health` reports the running backend.
+- `POST /v1/apps/{app}/secrets` sets and deletes secrets in bulk
+  (`{"values": {name: value}}`, `null` deletes), atomically and under a single
+  new secrets version.
+- `PUT /v1/apps/{app}/volumes/{vol}/extend` grows a volume (never shrinks it,
+  `400` otherwise) and answers `{needs_restart, volume}`; `needs_restart` is
+  set when the volume is attached to a machine.
+- Volume creation honors `snapshot_retention` (default 5 days),
+  `auto_backup_enabled` (default `true`), `require_unique_zone` (default
+  `true`: same-named volumes land in different zones) and
+  `unique_zone_app_wide`.
+- Pagination as in the spec: the certificate list always pages (25 by
+  default, at most 500, `next_cursor`, `total_count`, `filter`); the app list
+  pages with `limit`/`cursor` (`next_cursor`, `total_apps`); the machine and
+  volume lists page with `limit` and return the cursor in the
+  `fly-next-cursor` header.
+- Volume snapshots: `GET`/`POST /v1/apps/{app}/volumes/{vol}/snapshots` list
+  and take snapshots, which expire after the volume's `snapshot_retention`
+  days on the injected clock; `snapshot_id` at volume creation restores from
+  one.
+- `host_status` on machines and volumes (`ok` from creation), with control
+  routes to inject `unknown` or `unreachable`:
+  `PUT /_mudflaps/apps/{app}/machines/{id}/host_status` and
+  `PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status`. A machine whose host
+  is not `ok` answers its config as `incomplete_config`, as flaps does.
+  `/_mudflaps/health` lists these routes under `control`.
+- Machines carry `version` (the same value as `instance_id`), and an update
+  with a `current_version` that is no longer the machine's answers `409`
+  without changing it. `lease_ttl` on create takes a lease and returns its
+  `nonce` in the create response. `checks` report the config's checks
+  (`config.checks` by name, service checks as `servicecheck-NN-<type>-<port>`),
+  `passing` while the machine is started and `warning` otherwise.
+
+### Changed
+
+- Error bodies follow the spec: `{"error": "..."}`, with a `status` word only
+  for a classified failure instead of the HTTP code as a number (which
+  clients such as fly-go, reading `status` as a string, could not decode).
+  Creating an app whose name is taken answers `422` with
+  `"status": "name_taken"` and `Name has already been taken` (was `409`).
+  A create without a name answers `name is required`, and one whose `name` and
+  `app_name` differ answers `400`.
+- Apps read back with the spec's App shape: `id`, `internal_numeric_id`,
+  `organization` as an object (`slug`, `name`, `internal_numeric_id`) instead
+  of the slug string, `network`, `network_cidr`, and live `machine_count` and
+  `volume_count`.
+- Machines read back with `host_status`, `version` and, when the config defines
+  checks, `checks`. Volumes read back with `host_status`.
+- A volume created without options reads back with `snapshot_retention: 5` and
+  `auto_backup_enabled: true`. Same-named volumes of an app land in different
+  zones (`local-1`, `local-2`, …) where every volume used to be in `local-1`.
+  A `snapshot_id` that names no live snapshot answers `404`; it used to be
+  ignored.
+- A machine created with `lease_ttl` is leased: update, start, stop, destroy
+  and the other lease-guarded calls answer `409` without its nonce. `lease_ttl`
+  used to be ignored.
+- An update with a stale `current_version` answers `409`; the field used to be
+  ignored.
+- The certificate list returns 25 certificates by default, with `next_cursor`
+  while more remain, and always carries `total_count`. It used to return every
+  certificate.
+- The app list always carries `total_apps`. A malformed `limit` or `cursor` on
+  a list answers `400`, as does a machine or volume `cursor` without `limit`,
+  a machine or volume `limit` over 1000, and a malformed `updated_after`.
+- `POST /v1/apps` takes the spec's body: `name` (with `app_name` still accepted
+  as an alias), `network` (kept on the app, `default` when omitted) and
+  `enable_subdomains` (accepted, not modeled). An `idempotency_key` makes a
+  retry return the app the first request created — also when the retry omits
+  the name — and rejects the same key with another name with `422`.
+- `services[].autostop` answers like real Fly: `"off"` and `"stop"` read back
+  as the legacy booleans `false` and `true`, as the Machines API still does for
+  older clients; `"suspend"` and booleans read back unchanged.
+- `POST /v1/apps/{app}/secrets/{name}` answers `201`, as in the spec (was
+  `200`).
+- Volumes always carry `snapshot_retention` and `auto_backup_enabled` (even
+  when zero or `false`) and `attached_alloc_id`, as fly-go's Volume does.
+- `DELETE` of a certificate or an IP assignment answers `204` with no body, as
+  in the spec (was `200 {}`).
+- `DELETE /v1/apps/{app}/machines/{id}` refuses a machine that is not stopped,
+  suspended or failed with `412` and a `failed_precondition` message, as Fly
+  does, unless the request carries `?force=true` (or `?kill=true`, which
+  fly-go sends). This includes a `skip_launch` machine still in `created`. It
+  used to destroy a machine in any state. A repeated destroy of a machine that
+  is already `destroying` succeeds without `force` (#70).
+- Lists answer in a stable order (apps, secrets, certificates by name;
+  machines and volumes by ID; IPs by address) instead of Go's random map
+  order.
+- `GET /v1/apps` requires `org_slug`, as in the spec, and lists only that
+  organization's apps.
+- Certificates are created at `POST /v1/apps/{app}/certificates/acme`, which
+  answers `201`, as on Fly; `POST /v1/apps/{app}/certificates` now answers
+  `404` like the real router instead of creating one (#69).
+- Creating or updating a machine so that it mounts a volume another machine
+  holds answers `412` (`failed_precondition`) and changes nothing; it used to
+  succeed.
+- Deleting a volume that is attached to a machine answers `412`
+  (`failed_precondition`) and leaves the volume; it used to delete it.
+- While a machine's or volume's injected `host_status` is not `ok`, the
+  operations that need the host answer `503` (`unavailable: …`) and change
+  nothing: start, stop, restart, suspend, update, exec, signal, ps and a
+  destroy without `force` on a machine; extend, snapshot and delete on a
+  volume. Reads and a forced destroy still work.
+- `GET /v1/orgs/{org}/machines` and `/volumes` answer the spec's objects
+  instead of bare arrays: machine overviews (with `app_name`, `version` and a
+  reduced config) oldest `updated_at` first with `next_cursor`,
+  `last_machine_id`, `last_updated_at` and `error_regions`, and volumes (with
+  `app_name`) with `next_cursor` and `last_volume_id`. Both page with `limit`
+  (default and cap 1000); the machine list takes `updated_after`.
+
+### Fixed
+
+- The OpenAPI links in `CONTRIBUTING.md`, the API coverage page and the
+  `internal/flaps` package doc pointed at
+  `https://docs.machines.dev/spec/openapi3.json`, which now redirects to a 404;
+  they point at `https://docs.fly.io/api/machines/openapi.json`.
+- A machine's `config` now reads back as the client sent it. Members mudflaps
+  does not model — `files`, `init`, `stop_config`, `checks`, `dns`,
+  `processes`, `services[].autostop`/`autostart`/`min_machines_running`/
+  `checks`, `ports[].force_https`/`tls_options`/`http_options`, extra `guest`,
+  `restart` and `mounts` members, and anything the API adds later — were
+  dropped on decode, so a deployed config looked drifted on every read. They
+  are now kept verbatim on the object they belong to and echoed by create,
+  get, list, org list and update; an update still replaces the config whole.
+- A volume's `attached_machine_id` was always `null`. It now follows the
+  `config.mounts` of the app's machines: set when a machine that mounts the
+  volume is created or updated, cleared when the mount is dropped or the
+  machine is destroyed.
+- Every machine had the same `private_ip`. Each now gets a distinct address
+  inside its app's `network_cidr`.
+
 ## [0.5.0] - 2026-07-16
 
 ### Added

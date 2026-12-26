@@ -1,0 +1,85 @@
+// Package backend defines the contract between the API layer and whatever
+// realizes machines, volumes and apps behind it.
+//
+// The server owns the Machines-API semantics: request validation, leases,
+// status codes, and the canonical state in internal/store — including the
+// transient state a request sets synchronously (starting, stopping, …). A
+// Backend does the work behind each operation and, for lifecycle calls,
+// settles the machine into its resting state by writing to that same store
+// once the work is done.
+//
+// The memory backend (internal/machine.Advancer) does no real work: it only
+// moves states after short delays on the injected clock. A backend that runs
+// real workloads implements the same interface.
+package backend
+
+import (
+	"context"
+
+	"github.com/intentius/mudflaps/internal/flaps"
+)
+
+// Memory names the in-memory backend, the default.
+const Memory = "memory"
+
+// Backend realizes machine lifecycle operations and the resources around them.
+// Methods are called concurrently from request handlers and must be safe for
+// concurrent use.
+//
+// The seven lifecycle methods (Create … Destroy) return at once and do their
+// work asynchronously: the server answers the client without waiting. A
+// failure surfaces as the machine's state (`failed`), as it does on Fly when an
+// accepted machine cannot boot, not as an error. A machine can be removed from
+// the store while its work is pending (its app was deleted); the backend treats
+// that as cancellation, not as an error.
+type Backend interface {
+	// Create boots a newly recorded machine (the server has stored it in
+	// `creating`). The backend moves it through `starting` to `started`, or to
+	// `failed` when it cannot boot.
+	Create(app, machineID string)
+	// Start boots a stopped or suspended machine (stored in `starting`) to
+	// `started` or `failed`.
+	Start(app, machineID string)
+	// Stop halts a machine (stored in `stopping`) and settles it in `stopped`.
+	Stop(app, machineID string)
+	// Restart reboots a machine (stored in `restarting`) to `started` or
+	// `failed`.
+	Restart(app, machineID string)
+	// Suspend suspends a machine (stored in `suspending`) and settles it in
+	// `suspended`.
+	Suspend(app, machineID string)
+	// Update boots the version the server has just minted: the new config and
+	// instance_id are stored and the machine is in `replacing`. The backend
+	// replaces whatever ran the previous version and settles in `started` or
+	// `failed`.
+	Update(app, machineID string)
+	// Destroy tears a machine down (stored in `destroying`) and removes it
+	// from the store once it is gone.
+	Destroy(app, machineID string)
+
+	// Signal delivers a signal (a validated name such as "SIGTERM") to the
+	// machine's main process.
+	Signal(ctx context.Context, app, machineID, signal string) error
+	// Exec runs a command in the machine and returns its result. The request
+	// is known to name a command.
+	Exec(ctx context.Context, app, machineID string, req flaps.MachineExecRequest) (flaps.ExecResponse, error)
+	// Ps lists the machine's processes.
+	Ps(ctx context.Context, app, machineID string) ([]flaps.ProcessStat, error)
+
+	// CreateVolume provisions a volume the server has just recorded. On error
+	// the server drops the record and answers 500.
+	CreateVolume(ctx context.Context, app string, v flaps.Volume) error
+	// DestroyVolume releases a volume before the server drops its record. On
+	// error the record stays and the server answers 500.
+	DestroyVolume(ctx context.Context, app string, v flaps.Volume) error
+
+	// CreateApp provisions what an app needs (for example its private
+	// network) after the server has recorded it. On error the server drops
+	// the record and answers 500.
+	CreateApp(ctx context.Context, app flaps.App) error
+	// DestroyApp releases everything the backend holds for an app — its
+	// machines, volumes and network — before the server drops the app and
+	// its machines from the store. On error the app stays and the server
+	// answers 500.
+	DestroyApp(ctx context.Context, app string) error
+}

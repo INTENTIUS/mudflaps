@@ -559,7 +559,7 @@ func TestDestroyReapsAndBlocksResurrection(t *testing.T) {
 	h := newHarness(t)
 	m := h.createStartedMachine("demo")
 
-	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID, nil, nil); code != http.StatusOK {
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID+"?force=true", nil, nil); code != http.StatusOK {
 		t.Fatalf("destroy = %d %s", code, body)
 	}
 	// While destroying (before reap), a mutating op is rejected, not obeyed.
@@ -638,7 +638,7 @@ func TestDestroyAndWaitDestroyed(t *testing.T) {
 	h := newHarness(t)
 	m := h.createStartedMachine("demo")
 
-	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID, nil, nil); code != http.StatusOK {
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID+"?force=true", nil, nil); code != http.StatusOK {
 		t.Fatalf("destroy = %d %s", code, body)
 	}
 	h.clk.Advance(time.Hour)
@@ -986,8 +986,8 @@ func TestSecretsApplyOnly(t *testing.T) {
 	// set
 	code, body := h.do(http.MethodPost, "/v1/apps/demo/secrets/DATABASE_URL",
 		flaps.SetAppSecretRequest{Value: "postgres://secret"}, nil)
-	if code != http.StatusOK {
-		t.Fatalf("set secret = %d %s", code, body)
+	if code != http.StatusCreated {
+		t.Fatalf("set secret = %d %s, want 201", code, body)
 	}
 	var setResp flaps.SetAppSecretResp
 	h.mustJSON(body, &setResp)
@@ -1049,9 +1049,9 @@ func TestIPAssignments(t *testing.T) {
 	if len(list.IPs) != 2 {
 		t.Fatalf("expected 2 ips, got %d", len(list.IPs))
 	}
-	// delete one
-	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/ip_assignments/"+ip.IP, nil, nil); code != http.StatusOK {
-		t.Fatalf("delete ip = %d", code)
+	// delete one: 204 with no body, as in the spec
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/ip_assignments/"+ip.IP, nil, nil); code != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("delete ip = %d %q, want 204 with no body", code, body)
 	}
 	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/ip_assignments/9.9.9.9", nil, nil); code != http.StatusNotFound {
 		t.Fatalf("delete missing ip = %d, want 404", code)
@@ -1065,9 +1065,9 @@ func TestCertificates(t *testing.T) {
 		t.Fatalf("create app = %d %s", code, body)
 	}
 	// create
-	code, body := h.do(http.MethodPost, "/v1/apps/demo/certificates", flaps.CreateCertificateRequest{Hostname: "example.com"}, nil)
-	if code != http.StatusOK {
-		t.Fatalf("create cert = %d %s", code, body)
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/certificates/acme", flaps.CreateCertificateRequest{Hostname: "example.com"}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("create cert = %d %s, want 201", code, body)
 	}
 	var cert flaps.CertificateDetailResponse
 	h.mustJSON(body, &cert)
@@ -1085,9 +1085,12 @@ func TestCertificates(t *testing.T) {
 	if len(list.Certificates) != 1 || list.Certificates[0].Hostname != "example.com" {
 		t.Fatalf("unexpected cert list: %+v", list)
 	}
-	// delete
-	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusOK {
-		t.Fatalf("delete cert = %d", code)
+	// delete: 204 with no body, as in the spec
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusNoContent || len(body) != 0 {
+		t.Fatalf("delete cert = %d %q, want 204 with no body", code, body)
+	}
+	if code, _ := h.do(http.MethodDelete, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("delete a deleted cert, want 404")
 	}
 	if code, _ := h.do(http.MethodGet, "/v1/apps/demo/certificates/example.com", nil, nil); code != http.StatusNotFound {
 		t.Fatalf("get after delete = %d, want 404", code)
@@ -1135,18 +1138,19 @@ func TestOrgScopedListing(t *testing.T) {
 		}
 	}
 	_, body := h.do(http.MethodGet, "/v1/orgs/acme/machines", nil, nil)
-	var machines []flaps.Machine
-	h.mustJSON(body, &machines)
-	if len(machines) != 2 {
-		t.Fatalf("org acme machines = %d, want 2", len(machines))
+	var resp flaps.OrgMachinesResponse
+	h.mustJSON(body, &resp)
+	if len(resp.Machines) != 2 {
+		t.Fatalf("org acme machines = %d, want 2", len(resp.Machines))
 	}
 	// unknown org -> empty list, not 404
 	code, body := h.do(http.MethodGet, "/v1/orgs/nobody/machines", nil, nil)
 	if code != http.StatusOK {
 		t.Fatalf("unknown org = %d, want 200", code)
 	}
-	h.mustJSON(body, &machines)
-	if len(machines) != 0 {
-		t.Fatalf("unknown org machines = %d, want 0", len(machines))
+	resp = flaps.OrgMachinesResponse{}
+	h.mustJSON(body, &resp)
+	if len(resp.Machines) != 0 {
+		t.Fatalf("unknown org machines = %d, want 0", len(resp.Machines))
 	}
 }
