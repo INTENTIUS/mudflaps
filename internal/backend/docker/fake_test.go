@@ -567,6 +567,13 @@ func (fd *fakeDaemon) serve(w http.ResponseWriter, r *http.Request) {
 			ref += ":" + tag
 		}
 		w.WriteHeader(200)
+		if ref == "stuck/app:1" { // a registry that never answers
+			w.(http.Flusher).Flush()
+			fd.mu.Unlock()
+			<-r.Context().Done()
+			fd.mu.Lock()
+			return
+		}
 		if !fd.pullable[ref] {
 			_, _ = io.WriteString(w, `{"status":"Pulling"}`+"\n"+`{"errorDetail":{"message":"pull access denied for `+ref+`"},"error":"pull access denied"}`+"\n")
 			return

@@ -21,6 +21,7 @@ it needs no Docker SDK and no `docker` CLI.
 | `-docker-self` | `MUDFLAPS_DOCKER_SELF` | detected | The container mudflaps runs in (ID or name). |
 | `-docker-ping-interval` | `MUDFLAPS_DOCKER_PING_INTERVAL` | `5s` | How often mudflaps pings the daemon (see [Host status](#host-status)). |
 | `-docker-ping-failures` | `MUDFLAPS_DOCKER_PING_FAILURES` | `3` | Failed pings in a row before every host is `unreachable`. |
+| `-docker-pull-timeout` | `MUDFLAPS_DOCKER_PULL_TIMEOUT` | `30m` | How long an image pull may take before the machine settles in `failed`. |
 | `-docker-helper-image` | `MUDFLAPS_DOCKER_HELPER_IMAGE` | — | Image that copies a volume's data for [snapshots](#volume-snapshots) when no machine has run on the volume; never pulled. |
 | `-docker-shared-containers` | `MUDFLAPS_DOCKER_SHARED_CONTAINERS` | — | Containers that join every app's network, as `name[:alias],…` (see [Shared containers](#shared-containers)). |
 | `-docker-labels` | `MUDFLAPS_DOCKER_LABELS` | — | Extra labels on every container, network and volume mudflaps creates, as `key=value,…`. |

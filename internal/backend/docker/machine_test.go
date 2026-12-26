@@ -669,3 +669,15 @@ func TestContainerNameTaken(t *testing.T) {
 		t.Fatalf("the machine's container = %+v, want the one left behind replaced", c)
 	}
 }
+
+// TestPullTimeout: a pull that does not end fails the machine.
+func TestPullTimeout(t *testing.T) {
+	b, st := openBackend(t, newFakeDaemon(t))
+	b.cfg.PullTimeout = 20 * time.Millisecond
+	newMachine(t, st, "m1", `{"image": "stuck/app:1"}`, flaps.StateCreating)
+	b.Create("demo", "m1")
+	waitState(t, st, "m1", flaps.StateFailed)
+	if err := b.ensureImage(t.Context(), "stuck/app:1"); err == nil || !strings.Contains(err.Error(), "not done after 20ms") {
+		t.Fatalf("ensureImage = %v, want the timeout", err)
+	}
+}

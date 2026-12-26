@@ -520,7 +520,13 @@ func (b *Backend) ensureImage(ctx context.Context, ref string) error {
 	if err != nil || ok {
 		return err
 	}
-	return b.client.PullImage(ctx, ref, b.cfg.Platform)
+	pull, cancel := context.WithTimeout(ctx, b.cfg.PullTimeout)
+	defer cancel()
+	err = b.client.PullImage(pull, ref, b.cfg.Platform)
+	if err != nil && ctx.Err() == nil && pull.Err() != nil {
+		return fmt.Errorf("pull %s: not done after %s", ref, b.cfg.PullTimeout)
+	}
+	return err
 }
 
 // ---- exec, signal, ps ----

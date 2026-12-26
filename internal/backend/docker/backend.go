@@ -62,6 +62,9 @@ type Config struct {
 	// unreachable (DefaultPingInterval, DefaultPingFailures when zero).
 	PingInterval time.Duration
 	PingFailures int
+	// PullTimeout is how long an image pull may take (DefaultPullTimeout when
+	// zero).
+	PullTimeout time.Duration
 	// HelperImage is the image of the containers that copy a volume's data
 	// for a snapshot when no machine has run on the volume (otherwise they
 	// run the last machine's image). It must be present on the daemon:
@@ -124,10 +127,13 @@ func ParseSharedContainers(s string) ([]SharedContainer, error) {
 	return out, nil
 }
 
+// DefaultPullTimeout is long enough for a large image on a slow line.
+const DefaultPullTimeout = 30 * time.Minute
+
 // DefaultConfig is the configuration used when nothing is overridden.
 func DefaultConfig() Config {
 	return Config{Prefix: "mudflaps-", Namespace: "default", Platform: "linux/amd64",
-		PingInterval: DefaultPingInterval, PingFailures: DefaultPingFailures}
+		PingInterval: DefaultPingInterval, PingFailures: DefaultPingFailures, PullTimeout: DefaultPullTimeout}
 }
 
 // The labels mudflaps puts on the resources it creates.
@@ -227,6 +233,9 @@ func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log
 	}
 	if cfg.PingFailures <= 0 {
 		cfg.PingFailures = def.PingFailures
+	}
+	if cfg.PullTimeout <= 0 {
+		cfg.PullTimeout = def.PullTimeout
 	}
 	if err := cfg.validate(); err != nil {
 		return nil, err

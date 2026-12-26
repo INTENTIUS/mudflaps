@@ -96,6 +96,8 @@ func run(ctx context.Context, args []string) error {
 		"docker backend: how often the daemon is pinged")
 	dockerPingFailures := flag.Int("docker-ping-failures", envInt("MUDFLAPS_DOCKER_PING_FAILURES", dockerDefaults.PingFailures),
 		"docker backend: failed pings in a row before every host is reported unreachable")
+	dockerPullTimeout := flag.Duration("docker-pull-timeout", envDuration("MUDFLAPS_DOCKER_PULL_TIMEOUT", dockerDefaults.PullTimeout),
+		"docker backend: how long an image pull may take before the machine settles in failed")
 	dockerHelperImage := flag.String("docker-helper-image", os.Getenv("MUDFLAPS_DOCKER_HELPER_IMAGE"),
 		"docker backend: image (present on the daemon, never pulled) that copies a volume's data for snapshots when no machine has run on it")
 	dockerShared := flag.String("docker-shared-containers", os.Getenv("MUDFLAPS_DOCKER_SHARED_CONTAINERS"),
@@ -198,6 +200,7 @@ func run(ctx context.Context, args []string) error {
 				DataVolume:   *dataVolume,
 				PingInterval: *dockerPingInterval,
 				PingFailures: *dockerPingFailures,
+				PullTimeout:  *dockerPullTimeout,
 				HelperImage:  *dockerHelperImage,
 
 				SharedContainers: shared,
