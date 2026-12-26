@@ -218,6 +218,7 @@ func (b *Backend) Start(app, machineID string) {
 			}
 		case in.State.Running:
 		default:
+			b.keepOutput(ctx, app, machineID)
 			if err := b.removeContainer(ctx, in.ID); err != nil {
 				b.settleFromContainer(ctx, app, machineID, flaps.EventStart)
 				return err
@@ -282,6 +283,7 @@ func (b *Backend) Restart(app, machineID string, how flaps.StopOptions) {
 		}
 		exit := b.requestedExit(ctx, app, machineID, count)
 		b.record(app, machineID, func(m *flaps.Machine) { m.AddRequestedExit(exit) })
+		b.keepOutput(ctx, app, machineID)
 		if _, err := b.removeMachine(ctx, app, machineID); err != nil {
 			b.settleFromContainer(ctx, app, machineID, flaps.EventRestart)
 			return err
@@ -322,6 +324,7 @@ func (b *Backend) Update(app, machineID string, launch bool) {
 		if err := b.stopContainer(ctx, app, machineID, flaps.StopOptions{}); err != nil {
 			b.log.Warn("docker update: stop of the old container failed", "app", app, "machine", machineID, "err", err)
 		}
+		b.keepOutput(ctx, app, machineID)
 		if _, err := b.removeMachine(ctx, app, machineID); err != nil {
 			b.settle(app, machineID, flaps.StateFailed, flaps.EventUpdate)
 			return err
@@ -345,6 +348,7 @@ func (b *Backend) Destroy(app, machineID string) {
 		if b.api != nil {
 			b.api.close(app, machineID)
 		}
+		b.output.forget(machineKey(app, machineID))
 		if err := b.store.DeleteMachine(app, machineID); err != nil &&
 			!errors.Is(err, store.ErrMachineNotFound) && !errors.Is(err, store.ErrAppNotFound) {
 			return err

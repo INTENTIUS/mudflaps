@@ -590,6 +590,27 @@ What differs from Fly:
   in a file, with `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_SESSION_NAME` set. Here
   its entrypoint can do the same with the request above.
 
+## Machine output
+
+The Machines API has no route for a machine's output. `fly logs` reads
+`GET /api/v1/apps/<app>/logs` on Fly's other API, `api.fly.io`, which Fly
+[documents](https://docs.fly.io/monitoring/logs-api-options) without supporting it
+officially. mudflaps answers it on the same port as the Machines API, with the
+same parameters (`region`, `instance`, `next_token`), the same members and pages of
+100. What differs from Fly:
+
+- the lines are those the machine's process writes, as `level` `info` and provider
+  `app`. Fly's log also has lines of its own, of the machine's boot and exit and of
+  the proxy;
+- a machine's lines go when it is destroyed. On Fly they stay for as long as Fly
+  keeps logs;
+- without `next_token` the answer is the last 100 lines of any age, where Fly
+  looks back 24 hours;
+- a page has more than 100 lines when several share the time of the last one, so
+  that the next page starts after all of them;
+- the memory backend runs nothing, so its answer is empty;
+- live streaming over NATS is not served.
+
 ## Lists and pagination
 
 Every list answers in a stable order: apps, secrets and certificates by name,

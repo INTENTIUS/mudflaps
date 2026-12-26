@@ -320,6 +320,24 @@ them under `/_mudflaps/oidc/<org slug>/` on the API's port.
 `openssl genrsa -out key.pem 2048` makes a key that several runs can share. The
 claims, and what differs from Fly, are in [fidelity](fidelity.md#oidc-tokens).
 
+## Machine output
+
+A machine's stdout and stderr can be read while it runs and after it has exited,
+until it is destroyed:
+
+```sh
+curl "http://localhost:4280/api/v1/apps/demo/logs?instance=<machine id>"
+```
+
+The answer has the last 100 lines, oldest first, and a `meta.next_token`. Sent
+back as `?next_token=`, it gives the lines after those. `?region=` picks a region,
+and without either filter the answer covers all the app's machines.
+
+The lines are read from the daemon, so its containers need a log driver it can
+read back, as its default is. A restart, a start and an update put a machine on a
+new container: mudflaps then keeps the last 10,000 lines of the earlier ones in
+memory. What differs from Fly is in [fidelity](fidelity.md#machine-output).
+
 ## Host status
 
 The daemon is every machine's and volume's host, and mudflaps derives

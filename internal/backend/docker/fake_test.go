@@ -13,6 +13,7 @@ import (
 	posixpath "path"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -60,6 +61,26 @@ type fakeContainer struct {
 	// Removing marks a removal someone else started: removing it again
 	// answers 409 until finishRemoval.
 	Removing bool
+	Log      []fakeLog
+}
+
+// fakeLog is a message of a container's log; one without a newline at its end
+// goes on in the next.
+type fakeLog struct {
+	Stream byte
+	At     time.Time
+	Text   string
+}
+
+// write adds messages to a container's log.
+func (fd *fakeDaemon) write(ref string, msgs ...fakeLog) {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	c := fd.find(ref)
+	if c == nil {
+		fd.t.Fatalf("write: no container %s", ref)
+	}
+	c.Log = append(c.Log, msgs...)
 }
 
 type fakeFile struct {
@@ -644,7 +665,7 @@ func (fd *fakeDaemon) serveContainer(w http.ResponseWriter, r *http.Request, c *
 	case r.Method == http.MethodGet && op == "json":
 		var out ContainerInspect
 		out.ID, out.Name, out.State = c.ID, "/"+c.Name, c.State
-		out.Config.Labels = c.Spec.Labels
+		out.Config.Labels, out.Config.Tty = c.Spec.Labels, c.Spec.Tty
 		out.HostConfig.RestartPolicy = c.Spec.HostConfig.RestartPolicy
 		if c.State.Running && c.Spec.HostConfig.NetworkMode != "" {
 			out.NetworkSettings.Networks = map[string]EndpointAddress{
@@ -652,6 +673,29 @@ func (fd *fakeDaemon) serveContainer(w http.ResponseWriter, r *http.Request, c *
 			}
 		}
 		writeJSONFake(w, 200, out)
+	case r.Method == http.MethodGet && op == "logs" && c.Removing:
+		fakeError(w, http.StatusConflict, "can not get logs from container which is dead or marked for removal")
+	case r.Method == http.MethodGet && op == "logs":
+		log := c.Log
+		if n, err := strconv.Atoi(q.Get("tail")); err == nil {
+			log = log[max(0, len(log)-n):]
+		}
+		var since time.Time
+		if sec, ns, ok := strings.Cut(q.Get("since"), "."); ok {
+			s, _ := strconv.ParseInt(sec, 10, 64)
+			n, _ := strconv.ParseInt(ns, 10, 64)
+			since = time.Unix(s, n)
+		}
+		for _, m := range log {
+			if m.At.Before(since) {
+				continue
+			}
+			line := []byte(m.At.Format(time.RFC3339Nano) + " " + m.Text)
+			if !c.Spec.Tty {
+				line = fakeFrame(m.Stream, line)
+			}
+			_, _ = w.Write(line)
+		}
 	case op == "start":
 		if c.State.Running {
 			w.WriteHeader(304)

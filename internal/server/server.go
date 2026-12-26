@@ -83,6 +83,7 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/machines/{id}/exec",
 	"GET /v1/apps/{app}/machines/{id}/ps",
 	"POST /v1/tokens/oidc",
+	"GET /api/v1/apps/{app}/logs",
 	"GET /v1/platform/regions",
 	"GET /v1/orgs/{org_slug}/machines",
 	"GET /v1/orgs/{org_slug}/volumes",
@@ -430,6 +431,8 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /v1/orgs/{org_slug}/volumes", s.orgVolumes)
 
 	mux.HandleFunc("GET /v1/platform/regions", s.platformRegions)
+
+	mux.HandleFunc("GET /api/v1/apps/{app}/logs", s.appLogs)
 
 	mux.HandleFunc("POST /v1/tokens/oidc", s.createOIDCToken)
 	mux.HandleFunc("GET "+OIDCPath+"/{org}/.well-known/openid-configuration", s.oidcDiscovery)

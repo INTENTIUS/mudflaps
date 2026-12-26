@@ -61,6 +61,7 @@ rather than a misleading success.
 | DELETE | `/v1/apps/{app}/certificates/{hostname}` | Delete a certificate (`204`). |
 | GET | `/v1/orgs/{org}/machines` | Machine overviews across the org's apps, oldest `updated_at` first (paged, `updated_after`). |
 | GET | `/v1/orgs/{org}/volumes` | Volumes across the org's apps, by ID (paged). |
+| GET | `/api/v1/apps/{app}/logs` | The output of an app's machines, with `instance`, `region` and `next_token` (docker backend; empty with the memory backend). A route of Fly's own API, that `fly logs` reads. |
 | POST | `/v1/tokens/oidc` | A machine's OIDC token, over its `/.fly/api` (docker backend). |
 | GET | `/v1/platform/regions` | List Fly regions (a static, representative set), with `deprecated`. |
 | GET | `/_mudflaps/health` | Version, backend and coverage report (mudflaps-only). |

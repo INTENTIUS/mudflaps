@@ -210,7 +210,7 @@ func startStackWith(t *testing.T, idle time.Duration, mutate func(*docker.Config
 	go func() { _ = front.Serve(ctx, ln); close(done) }()
 	s := &stack{harness: &harness{t: t, ts: ts}, srv: srv, proxy: "http://" + ln.Addr().String(), dataDir: cfg.DataDir}
 	t.Cleanup(func() {
-		for _, app := range []string{"web", "idle", "snap", "down", "skip", "race", "shared", "late", "crash", "self"} {
+		for _, app := range []string{"web", "idle", "snap", "down", "skip", "race", "shared", "late", "crash", "self", "logs"} {
 			s.do(http.MethodDelete, "/v1/apps/"+app, nil, nil)
 		}
 		cancel()
@@ -922,4 +922,67 @@ func TestIntegrationBetweenCrashes(t *testing.T) {
 		t.Fatalf("events after an update in the pause:\n%s\nwant the machine to rest\n%s", got, held)
 	}
 	s.waitFor("crash", m.ID, flaps.StateStopped)
+}
+
+// TestIntegrationLogs: what a machine writes can be read while it runs and once
+// it has exited, that of its earlier containers included, until it is destroyed.
+func TestIntegrationLogs(t *testing.T) {
+	s := startStack(t, time.Hour)
+	if code, body := s.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "logs", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	create := func(init string) flaps.Machine {
+		t.Helper()
+		cfg := `{"image": "` + itImage + `", "init": {"exec": ` + init + `}, "restart": {"policy": "no"}}`
+		code, body := s.do(http.MethodPost, "/v1/apps/logs/machines", map[string]any{"config": rawJSON(cfg)}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("create machine: %d %s", code, body)
+		}
+		var m flaps.Machine
+		s.mustJSON(body, &m)
+		return m
+	}
+	// read polls the machine's messages until there are n.
+	read := func(id string, n int) []string {
+		t.Helper()
+		deadline := time.Now().Add(time.Minute)
+		for {
+			var out []string
+			for _, r := range s.logs("logs", "?instance="+id).Data {
+				out = append(out, r.Attributes.Message)
+			}
+			if len(out) >= n || time.Now().After(deadline) {
+				return out
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+	once := create(`["/machine", "echo", "hello"]`)
+	s.waitFor("logs", once.ID, flaps.StateStopped)
+	if got := read(once.ID, 1); len(got) != 1 || got[0] != "hello" {
+		t.Fatalf("output after the exit = %q", got)
+	}
+	if code, body := s.do(http.MethodPost, "/v1/apps/logs/machines/"+once.ID+"/start", nil, nil); code != http.StatusOK {
+		t.Fatalf("start: %d %s", code, body)
+	}
+	if got := read(once.ID, 2); len(got) != 2 || got[1] != "hello" {
+		t.Fatalf("output after a second run = %q, want both runs'", got)
+	}
+	failed := create(`["/machine", "stderr", "oops"]`)
+	if got := read(failed.ID, 1); len(got) != 1 || got[0] != "oops" {
+		t.Fatalf("stderr = %q", got)
+	}
+	if all := s.logs("logs", ""); len(all.Data) != 3 {
+		t.Fatalf("the app's entries = %+v, want three", all.Data)
+	}
+	if code, body := s.do(http.MethodDelete, "/v1/apps/logs/machines/"+once.ID+"?force=true", nil, nil); code != http.StatusOK {
+		t.Fatalf("destroy: %d %s", code, body)
+	}
+	deadline := time.Now().Add(time.Minute)
+	for len(s.logs("logs", "?instance="+once.ID).Data) != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("a destroyed machine's output can still be read")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }

@@ -373,6 +373,7 @@ type ContainerInspect struct {
 	State  ContainerState `json:"State"`
 	Config struct {
 		Labels map[string]string `json:"Labels"`
+		Tty    bool              `json:"Tty"`
 	} `json:"Config"`
 	HostConfig struct {
 		RestartPolicy RestartPolicy `json:"RestartPolicy"`
