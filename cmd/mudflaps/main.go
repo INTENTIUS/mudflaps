@@ -178,6 +178,20 @@ func run(ctx context.Context, args []string) error {
 	if *proxyAddr != "" && openBackend == nil {
 		return fmt.Errorf("the proxy needs a backend that runs machines (such as %s); %s has nothing to forward to", backend.Docker, *backendName)
 	}
+	// The addresses are taken before the backend opens: with -docker-clean that
+	// removes resources, which may be those of the mudflaps that holds them.
+	apiListener, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = apiListener.Close() }()
+	var proxyListener net.Listener
+	if *proxyAddr != "" {
+		if proxyListener, err = net.Listen("tcp", *proxyAddr); err != nil {
+			return fmt.Errorf("proxy: %w", err)
+		}
+		defer func() { _ = proxyListener.Close() }()
+	}
 	srv, err := server.Open(server.Options{
 		SnapshotDelay: *snapshotDelay,
 
@@ -207,7 +221,6 @@ func run(ctx context.Context, args []string) error {
 	defer cancelBase()
 
 	httpServer := &http.Server{
-		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		BaseContext:       func(net.Listener) context.Context { return baseCtx },
@@ -215,19 +228,14 @@ func run(ctx context.Context, args []string) error {
 
 	proxyDone := make(chan struct{})
 	close(proxyDone)
-	if *proxyAddr != "" {
+	if proxyListener != nil {
 		p := proxy.New(proxy.Config{Addr: *proxyAddr, Domain: *proxyDomain, Idle: *proxyIdle, RefusedRetry: *proxyRefusedRetry},
 			srv.Store(), machines, srv, nil, logger)
-		ln, err := net.Listen("tcp", *proxyAddr)
-		if err != nil {
-			_ = srv.Close()
-			return fmt.Errorf("proxy: %w", err)
-		}
 		logger.Info("fly proxy listening", "addr", *proxyAddr, "domain", p.Domain())
 		proxyDone = make(chan struct{})
 		go func() {
 			defer close(proxyDone)
-			if err := p.Serve(baseCtx, ln); err != nil {
+			if err := p.Serve(baseCtx, proxyListener); err != nil {
 				logger.Error("fly proxy stopped", "err", err)
 			}
 		}()
@@ -240,7 +248,7 @@ func run(ctx context.Context, args []string) error {
 			"version", version,
 			"backend", *backendName,
 			"hint", "set FLY_FLAPS_BASE_URL=http://localhost"+portHint(*addr))
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		if err := httpServer.Serve(apiListener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
 	}()
