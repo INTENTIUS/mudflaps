@@ -27,6 +27,12 @@ it needs no Docker SDK and no `docker` CLI.
 | `-data-dir` | `MUDFLAPS_DATA_DIR` | temp dir; `/var/lib/mudflaps` in the image | Where mudflaps keeps its files: the machines' `/.fly/api` sockets and the volume snapshots. |
 | `-data-volume` | `MUDFLAPS_DATA_VOLUME` | — | In a container: the named volume mounted at `MUDFLAPS_DATA_DIR`. |
 
+With this backend the API listens on `127.0.0.1:4280` unless `-addr`
+(`MUDFLAPS_ADDR`) says otherwise: it asks for no token, and whoever reaches it
+can run containers on the daemon. The image sets `MUDFLAPS_ADDR=:4280`, since a
+container's own localhost cannot be published; publish the port on the host's
+localhost, as in the examples below.
+
 mudflaps negotiates the Engine API version (it speaks 1.41 to 1.48) and exits
 at once when the daemon does not answer.
 
@@ -305,7 +311,7 @@ mudflaps needs the daemon's socket. Mount it, and let the image's `nonroot`
 user use it by adding the socket's group:
 
 ```sh
-docker run --rm -p 4280:4280 \
+docker run --rm -p 127.0.0.1:4280:4280 \
   -v /var/run/docker.sock:/var/run/docker.sock \
   --group-add "$(stat -c %g /var/run/docker.sock)" \
   -e MUDFLAPS_BACKEND=docker \
@@ -322,7 +328,7 @@ from prefixing it, so `MUDFLAPS_DATA_VOLUME` can name it):
 services:
   mudflaps:
     image: mudflaps:local
-    ports: ["4280:4280", "8080:8080"]
+    ports: ["127.0.0.1:4280:4280", "127.0.0.1:8080:8080"]
     networks:
       default:
         gw_priority: 1 # keep the default gateway, and the ports, here
@@ -366,8 +372,10 @@ connect: permission denied`.
 
 !!! warning
     Access to the Docker socket is root-equivalent on the host: whoever can
-    talk to mudflaps can run containers there. Bind its port to localhost or a
-    private network, and run it only on hosts meant for tests.
+    talk to mudflaps can run containers there. Keep its port on localhost or a
+    private network, and run it only on hosts meant for tests. In a container
+    mudflaps joins every app's network, so the machines it runs can reach its
+    API too.
 
 ## Not modeled yet
 

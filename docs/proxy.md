@@ -6,7 +6,7 @@ machines, starts a machine when none runs, and stops idle ones. It turns on
 when `MUDFLAPS_PROXY_ADDR` is set.
 
 ```sh
-MUDFLAPS_BACKEND=docker MUDFLAPS_PROXY_ADDR=:8080 mudflaps
+MUDFLAPS_BACKEND=docker MUDFLAPS_PROXY_ADDR=127.0.0.1:8080 mudflaps
 curl http://web.localhost:8080/      # app "web"
 ```
 

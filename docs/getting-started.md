@@ -3,7 +3,7 @@
 ## Run with Docker
 
 ```sh
-docker run --rm -p 4280:4280 ghcr.io/intentius/mudflaps:latest
+docker run --rm -p 127.0.0.1:4280:4280 ghcr.io/intentius/mudflaps:latest
 ```
 
 ## Run with Go
@@ -14,13 +14,14 @@ mudflaps
 ```
 
 By default mudflaps listens on `:4280`, echoing Fly's internal
-`_api.internal:4280`. Change it with `-addr` or the `MUDFLAPS_ADDR` environment
+`_api.internal:4280`, and with the [docker backend](docker-backend.md) on
+`127.0.0.1:4280`. Change it with `-addr` or the `MUDFLAPS_ADDR` environment
 variable:
 
 ```sh
-mudflaps -addr :8080
+mudflaps -addr 127.0.0.1:8080
 # or
-MUDFLAPS_ADDR=:8080 mudflaps
+MUDFLAPS_ADDR=127.0.0.1:8080 mudflaps
 ```
 
 ## Choose a backend

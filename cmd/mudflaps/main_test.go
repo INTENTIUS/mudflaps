@@ -67,3 +67,16 @@ func TestPortsAreTakenBeforeClean(t *testing.T) {
 		t.Fatalf("the daemon got %d requests, want none", n)
 	}
 }
+
+func TestListenAddr(t *testing.T) {
+	for _, c := range []struct{ addr, backend, want string }{
+		{"", "memory", ":4280"},
+		{"", "docker", "127.0.0.1:4280"},
+		{":4280", "docker", ":4280"},
+		{"0.0.0.0:80", "memory", "0.0.0.0:80"},
+	} {
+		if got := listenAddr(c.addr, c.backend); got != c.want {
+			t.Errorf("listenAddr(%q, %s) = %q, want %q", c.addr, c.backend, got, c.want)
+		}
+	}
+}

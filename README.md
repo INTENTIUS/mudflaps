@@ -37,7 +37,7 @@ Testing a Machines-API client, such as an infrastructure-as-code applier, requir
 Run the container:
 
 ```sh
-docker run --rm -p 4280:4280 ghcr.io/intentius/mudflaps:latest
+docker run --rm -p 127.0.0.1:4280:4280 ghcr.io/intentius/mudflaps:latest
 ```
 
 Or install with Go:
@@ -55,7 +55,8 @@ export FLY_FLAPS_BASE_URL=http://localhost:4280
 ```
 
 The listen address is configurable with `-addr` or `MUDFLAPS_ADDR` (default
-`:4280`, matching Fly's internal `_api.internal:4280`).
+`:4280`, matching Fly's internal `_api.internal:4280`; `127.0.0.1:4280` with the
+docker backend).
 
 What sits behind the machines is chosen with `-backend` or `MUDFLAPS_BACKEND`.
 `memory`, the default, runs nothing: it moves machines through their states on

@@ -29,8 +29,26 @@ import (
 // version is stamped at build time via -ldflags "-X main.version=...".
 var version = "dev"
 
-// defaultAddr echoes Fly's internal flaps address (_api.internal:4280).
-const defaultAddr = ":4280"
+// defaultAddr echoes Fly's internal flaps address (_api.internal:4280). With
+// the docker backend it is on localhost only: whoever reaches that API runs
+// containers on the daemon, with no token asked.
+const (
+	defaultAddr       = ":4280"
+	defaultDockerAddr = "127.0.0.1:4280"
+)
+
+// listenAddr is where the API listens: where it is told to or, if nowhere, at
+// the backend's default.
+func listenAddr(addr, backendName string) string {
+	switch {
+	case addr != "":
+		return addr
+	case backendName == backend.Docker:
+		return defaultDockerAddr
+	default:
+		return defaultAddr
+	}
+}
 
 // backendNames lists the backends -backend accepts, the default first.
 var backendNames = []string{backend.Memory, backend.Docker}
@@ -51,7 +69,8 @@ func main() {
 // environment.
 func run(ctx context.Context, args []string) error {
 	flag := flag.NewFlagSet("mudflaps", flag.ExitOnError)
-	addr := flag.String("addr", envOr("MUDFLAPS_ADDR", defaultAddr), "address to listen on (host:port)")
+	addr := flag.String("addr", os.Getenv("MUDFLAPS_ADDR"),
+		"address to listen on, host:port (default "+defaultAddr+", and "+defaultDockerAddr+" with the docker backend)")
 	backendName := flag.String("backend", envOr("MUDFLAPS_BACKEND", backend.Memory),
 		"machine backend: "+strings.Join(backendNames, ", "))
 	updatePromoteDelay := flag.Duration("update-promote-delay", envDuration("MUDFLAPS_UPDATE_PROMOTE_DELAY", 0),
@@ -110,6 +129,8 @@ func run(ctx context.Context, args []string) error {
 
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(logger)
+
+	*addr = listenAddr(*addr, *backendName)
 
 	if *showVersion {
 		logger.Info("mudflaps", "version", version)

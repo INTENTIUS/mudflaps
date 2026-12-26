@@ -32,6 +32,9 @@ COPY --from=build /out/mudflaps /usr/local/bin/mudflaps
 # writable too.
 COPY --from=build --chown=nonroot:nonroot /out/data /var/lib/mudflaps
 ENV MUDFLAPS_DATA_DIR=/var/lib/mudflaps
+# Inside a container localhost cannot be published: listen on every interface,
+# with any backend, and let the published port say who reaches it.
+ENV MUDFLAPS_ADDR=:4280
 EXPOSE 4280
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/mudflaps"]
