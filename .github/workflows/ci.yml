@@ -44,6 +44,25 @@ jobs:
       - name: Test with race and coverage
         run: go test -race -coverprofile=coverage.out ./...
 
+  docker:
+    name: Docker backend tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "1.25"
+          cache: true
+
+      - name: Vet with the docker tag
+        run: go vet -tags docker ./...
+
+      # As `just test-docker`, on the runner's own daemon.
+      - name: Test against the Docker daemon
+        run: go test -tags docker -count=1 -run Integration ./internal/backend/docker/ ./internal/server/
+
   docs:
     name: Docs build (strict)
     runs-on: ubuntu-latest
