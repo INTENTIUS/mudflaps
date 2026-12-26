@@ -58,10 +58,15 @@ func TestAppLogs(t *testing.T) {
 	if got := h.logs("demo", ""); len(got.Data) != 0 || got.Data == nil || got.Meta.NextToken != "" {
 		t.Fatalf("logs of silent machines = %+v, want an empty list", got)
 	}
-	// The two take turns, a to a second; the last two lines share an instant.
+	// The two take turns, a line a second; the last two lines share an instant,
+	// where the machine with the lower ID comes first.
+	turns := []flaps.Machine{a, b}
+	if b.ID < a.ID {
+		turns = []flaps.Machine{b, a}
+	}
 	start := time.Unix(1700000000, 5)
 	for i := range 150 {
-		m := []flaps.Machine{a, b}[i%2]
+		m := turns[i%2]
 		at := start.Add(time.Duration(i) * time.Second)
 		if i == 149 {
 			at = start.Add(148 * time.Second)
@@ -74,8 +79,8 @@ func TestAppLogs(t *testing.T) {
 		t.Fatalf("without a token: %d entries, want lines 50 to 149", n)
 	}
 	e := last.Data[1].Attributes
-	if e.Instance != b.ID || e.Region != "fra" || e.Level != "info" || e.Timestamp != "2023-11-14T22:14:11.000000005Z" ||
-		e.Meta.Instance != b.ID || e.Meta.Event.Provider != "app" {
+	if e.Instance != turns[1].ID || e.Region != turns[1].Region || e.Level != "info" || e.Timestamp != "2023-11-14T22:14:11.000000005Z" ||
+		e.Meta.Instance != turns[1].ID || e.Meta.Event.Provider != "app" {
 		t.Fatalf("entry = %+v", e)
 	}
 
