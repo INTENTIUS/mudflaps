@@ -6,13 +6,18 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+The default (`memory`) backend's HTTP answers change in this release. A client
+or test written against 0.5.0 can see different status codes, paths and body
+shapes, and requests that used to succeed can now be refused. The entries below
+list them.
+
 ### Added
 
 - Machine backends. The machine lifecycle (create, start, stop, restart,
   suspend, update, destroy), `exec`/`signal`/`ps`, volumes and apps now go
   through a backend interface (`internal/backend`), so a backend that runs real
   workloads can sit behind the same API. The existing in-memory state machine
-  is the `memory` backend: the default, with unchanged behavior. Select a
+  is the `memory` backend and is the default. Select a
   backend with `-backend` or `MUDFLAPS_BACKEND`; an unknown name fails at
   startup. `/_mudflaps/health` reports the running backend.
 - `POST /v1/apps/{app}/secrets` sets and deletes secrets in bulk
@@ -54,10 +59,30 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   clients such as fly-go, reading `status` as a string, could not decode).
   Creating an app whose name is taken answers `422` with
   `"status": "name_taken"` and `Name has already been taken` (was `409`).
+  A create without a name answers `name is required`, and one whose `name` and
+  `app_name` differ answers `400`.
 - Apps read back with the spec's App shape: `id`, `internal_numeric_id`,
   `organization` as an object (`slug`, `name`, `internal_numeric_id`) instead
   of the slug string, `network`, `network_cidr`, and live `machine_count` and
   `volume_count`.
+- Machines read back with `host_status`, `version` and, when the config defines
+  checks, `checks`. Volumes read back with `host_status`.
+- A volume created without options reads back with `snapshot_retention: 5` and
+  `auto_backup_enabled: true`. Same-named volumes of an app land in different
+  zones (`local-1`, `local-2`, …) where every volume used to be in `local-1`.
+  A `snapshot_id` that names no live snapshot answers `404`; it used to be
+  ignored.
+- A machine created with `lease_ttl` is leased: update, start, stop, destroy
+  and the other lease-guarded calls answer `409` without its nonce. `lease_ttl`
+  used to be ignored.
+- An update with a stale `current_version` answers `409`; the field used to be
+  ignored.
+- The certificate list returns 25 certificates by default, with `next_cursor`
+  while more remain, and always carries `total_count`. It used to return every
+  certificate.
+- The app list always carries `total_apps`. A malformed `limit` or `cursor` on
+  a list answers `400`, as does a machine or volume `cursor` without `limit`,
+  a machine or volume `limit` over 1000, and a malformed `updated_after`.
 - `POST /v1/apps` takes the spec's body: `name` (with `app_name` still accepted
   as an alias), `network` (kept on the app, `default` when omitted) and
   `enable_subdomains` (accepted, not modeled). An `idempotency_key` makes a
@@ -75,7 +100,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `DELETE /v1/apps/{app}/machines/{id}` refuses a machine that is not stopped,
   suspended or failed with `412` and a `failed_precondition` message, as Fly
   does, unless the request carries `?force=true` (or `?kill=true`, which
-  fly-go sends). It used to destroy a machine in any state.
+  fly-go sends). This includes a `skip_launch` machine still in `created`. It
+  used to destroy a machine in any state. A repeated destroy of a machine that
+  is already `destroying` succeeds without `force` (#70).
 - Lists answer in a stable order (apps, secrets, certificates by name;
   machines and volumes by ID; IPs by address) instead of Go's random map
   order.
@@ -86,7 +113,7 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `404` like the real router instead of creating one (#69).
 - Creating or updating a machine so that it mounts a volume another machine
   holds answers `412` (`failed_precondition`) and changes nothing; it used to
-  succeed and leave the volume with its holder.
+  succeed.
 - Deleting a volume that is attached to a machine answers `412`
   (`failed_precondition`) and leaves the volume; it used to delete it.
 - While a machine's or volume's injected `host_status` is not `ok`, the
@@ -100,8 +127,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `last_machine_id`, `last_updated_at` and `error_regions`, and volumes (with
   `app_name`) with `next_cursor` and `last_volume_id`. Both page with `limit`
   (default and cap 1000); the machine list takes `updated_after`.
-- Destroying a machine that is already `destroying` succeeds without doing
-  anything, as the spec describes (it answered `412` without `force`).
 
 ### Fixed
 
