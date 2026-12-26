@@ -19,10 +19,15 @@ import (
 // /.fly/api ("http://flaps/...").
 func socketDo(t *testing.T, sock, method, path string) (int, string) {
 	t.Helper()
+	short, done, err := shortSocketPath(sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
 	client := &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			return d.DialContext(ctx, "unix", short)
 		},
 	}}
 	req, err := http.NewRequestWithContext(t.Context(), method, "http://flaps"+path, nil)
@@ -209,7 +214,13 @@ func TestFlyAPISocketPerBoot(t *testing.T) {
 		if code, body := socketDo(t, sock, http.MethodGet, "/v1/apps/demo/secrets"); code != http.StatusOK || body != "api" {
 			t.Fatalf("the socket after %s = %d %q, want it served", boot.name, code, body)
 		}
-		if conn, err := net.Dial("unix", old); err == nil {
+		short, done, err := shortSocketPath(old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.Dial("unix", short)
+		done()
+		if err == nil {
 			_ = conn.Close()
 			t.Fatalf("the socket from before %s still answers", boot.name)
 		}
