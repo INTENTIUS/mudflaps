@@ -1,7 +1,7 @@
 //go:build docker
 
-// Integration tests against the real Docker daemon at MUDFLAPS_DOCKER_HOST
-// (default: the local socket). They run only with -tags docker:
+// Integration tests against the real Docker daemon at MUDFLAPS_DOCKER_HOST or
+// DOCKER_HOST (default: the local socket). They run only with -tags docker:
 //
 //	go test -tags docker -run Integration ./internal/backend/docker/
 //
@@ -44,7 +44,11 @@ func init() { settleTimeout = time.Minute }
 func TestMain(m *testing.M) {
 	itHost = os.Getenv("MUDFLAPS_DOCKER_HOST")
 	if itHost == "" {
-		itHost = DefaultHost
+		var err error
+		if itHost, err = HostFromEnv(); err != nil {
+			fmt.Fprintln(os.Stderr, "integration:", err)
+			os.Exit(1)
+		}
 	}
 	suffix := randomHex(4)
 	itNamespace = "itest-" + suffix

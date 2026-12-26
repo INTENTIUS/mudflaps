@@ -13,13 +13,29 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 )
 
 // DefaultHost is the Docker Engine endpoint mudflaps uses unless told
-// otherwise (MUDFLAPS_DOCKER_HOST).
+// otherwise (MUDFLAPS_DOCKER_HOST, DOCKER_HOST).
 const DefaultHost = "unix:///var/run/docker.sock"
+
+// HostFromEnv returns the endpoint DOCKER_HOST names, as the docker CLI reads
+// it, or DefaultHost. This client speaks plain HTTP: a tcp:// endpoint that
+// DOCKER_TLS_VERIFY or DOCKER_TLS wants TLS for is an error, not a connection
+// without it.
+func HostFromEnv() (string, error) {
+	host := os.Getenv("DOCKER_HOST")
+	if host == "" {
+		return DefaultHost, nil
+	}
+	if strings.HasPrefix(host, "tcp://") && (os.Getenv("DOCKER_TLS_VERIFY") != "" || os.Getenv("DOCKER_TLS") != "") {
+		return "", fmt.Errorf("DOCKER_HOST %s asks for TLS, which mudflaps does not speak: set MUDFLAPS_DOCKER_HOST to a unix:// or a plain tcp:// endpoint", host)
+	}
+	return host, nil
+}
 
 // The Engine API versions this client speaks. 1.41 brings the platform
 // parameter on container create, 1.42 the signal parameter on stop, 1.45
@@ -86,7 +102,7 @@ type Version struct {
 func (c *Client) Negotiate(ctx context.Context) (Version, error) {
 	resp, err := c.send(ctx, http.MethodGet, "/_ping", nil, nil, "")
 	if err != nil {
-		return Version{}, fmt.Errorf("docker daemon not reachable: %w", err)
+		return Version{}, fmt.Errorf("docker daemon not reachable (set DOCKER_HOST or MUDFLAPS_DOCKER_HOST to its endpoint): %w", err)
 	}
 	_ = resp.Body.Close()
 	resp, err = c.send(ctx, http.MethodGet, "/version", nil, nil, "")

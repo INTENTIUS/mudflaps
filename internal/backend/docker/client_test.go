@@ -13,6 +13,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/intentius/mudflaps/internal/store"
 )
 
 func TestNewClientHosts(t *testing.T) {
@@ -25,6 +27,40 @@ func TestNewClientHosts(t *testing.T) {
 		if _, err := NewClient(bad); err == nil {
 			t.Fatalf("NewClient(%q) accepted a bad host", bad)
 		}
+	}
+}
+
+// TestHostFromEnv: without a host of its own mudflaps uses DOCKER_HOST, but
+// does not drop the TLS it asks for.
+func TestHostFromEnv(t *testing.T) {
+	for _, c := range []struct{ host, verify, want string }{
+		{"", "", DefaultHost},
+		{"", "1", DefaultHost},
+		{"unix:///run/user/1000/docker.sock", "1", "unix:///run/user/1000/docker.sock"},
+		{"tcp://10.0.0.1:2375", "", "tcp://10.0.0.1:2375"},
+		{"tcp://10.0.0.1:2376", "1", ""},
+	} {
+		t.Setenv("DOCKER_HOST", c.host)
+		t.Setenv("DOCKER_TLS_VERIFY", c.verify)
+		t.Setenv("DOCKER_TLS", "")
+		if got, err := HostFromEnv(); got != c.want || (err != nil) != (c.want == "") {
+			t.Errorf("DOCKER_HOST=%q DOCKER_TLS_VERIFY=%q: %q, %v; want %q", c.host, c.verify, got, err, c.want)
+		}
+	}
+
+	fd := newFakeDaemon(t)
+	t.Setenv("DOCKER_HOST", fd.host())
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	cfg := testConfig(fd)
+	cfg.Host = ""
+	b, err := Open(t.Context(), cfg, store.New(), nil, nil)
+	if err != nil {
+		t.Fatalf("Open on DOCKER_HOST: %v", err)
+	}
+	_ = b.Close()
+	t.Setenv("DOCKER_HOST", "ssh://me@host")
+	if _, err := Open(t.Context(), cfg, store.New(), nil, nil); err == nil {
+		t.Fatal("Open on an ssh:// DOCKER_HOST succeeded")
 	}
 }
 

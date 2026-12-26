@@ -12,7 +12,7 @@ it needs no Docker SDK and no `docker` CLI.
 | Flag | Environment | Default | Meaning |
 | --- | --- | --- | --- |
 | `-backend docker` | `MUDFLAPS_BACKEND=docker` | `memory` | Select this backend. |
-| `-docker-host` | `MUDFLAPS_DOCKER_HOST` | `unix:///var/run/docker.sock` | Engine endpoint: `unix://`, `tcp://` or `http://`. |
+| `-docker-host` | `MUDFLAPS_DOCKER_HOST` | `DOCKER_HOST`, or `unix:///var/run/docker.sock` | [Engine endpoint](#the-engine-endpoint): `unix://`, `tcp://` or `http://`. |
 | `-docker-prefix` | `MUDFLAPS_DOCKER_PREFIX` | `mudflaps-` | Starts the name of every network, container and volume mudflaps creates. |
 | `-docker-namespace` | `MUDFLAPS_DOCKER_NAMESPACE` | `default` | Value of the `mudflaps.namespace` label on everything mudflaps creates. |
 | `-docker-platform` | `MUDFLAPS_DOCKER_PLATFORM` | `linux/amd64` | Platform images are pulled and containers created for. |
@@ -35,6 +35,21 @@ localhost, as in the examples below.
 
 mudflaps negotiates the Engine API version (it speaks 1.41 to 1.48) and exits
 at once when the daemon does not answer.
+
+### The Engine endpoint
+
+mudflaps uses, in this order, `-docker-host`, `MUDFLAPS_DOCKER_HOST`,
+`DOCKER_HOST` and `unix:///var/run/docker.sock`. It speaks plain HTTP over a Unix
+socket (`unix://`) or TCP (`tcp://`, `http://`). It refuses `ssh://`, `npipe://`,
+and a `tcp://` `DOCKER_HOST` with `DOCKER_TLS_VERIFY` or `DOCKER_TLS` set. It does
+not read the docker CLI's contexts; this prints the endpoint of the current one:
+
+```sh
+docker context inspect --format '{{.Endpoints.docker.Host}}'
+```
+
+A daemon on another machine runs the machines too, but `/.fly/api` needs one that
+shares mudflaps' files.
 
 ## Isolation
 

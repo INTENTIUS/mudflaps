@@ -1,8 +1,8 @@
 //go:build docker
 
 // Integration tests of the whole stack — API, docker backend, Fly Proxy and
-// /.fly/api — against the real Docker daemon at MUDFLAPS_DOCKER_HOST (default:
-// the local socket). They run only with -tags docker:
+// /.fly/api — against the real Docker daemon at MUDFLAPS_DOCKER_HOST or
+// DOCKER_HOST (default: the local socket). They run only with -tags docker:
 //
 //	go test -tags docker -run Integration ./internal/server/
 //
@@ -51,7 +51,11 @@ var (
 func TestMain(m *testing.M) {
 	itHost = os.Getenv("MUDFLAPS_DOCKER_HOST")
 	if itHost == "" {
-		itHost = docker.DefaultHost
+		var err error
+		if itHost, err = docker.HostFromEnv(); err != nil {
+			fmt.Fprintln(os.Stderr, "integration:", err)
+			os.Exit(1)
+		}
 	}
 	b := make([]byte, 4)
 	_, _ = rand.Read(b)

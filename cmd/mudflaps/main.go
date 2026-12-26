@@ -76,8 +76,8 @@ func run(ctx context.Context, args []string) error {
 	updatePromoteDelay := flag.Duration("update-promote-delay", envDuration("MUDFLAPS_UPDATE_PROMOTE_DELAY", 0),
 		"a machine update takes effect this long after it is accepted, as on Fly (0: within the request)")
 	dockerDefaults := docker.DefaultConfig()
-	dockerHost := flag.String("docker-host", envOr("MUDFLAPS_DOCKER_HOST", dockerDefaults.Host),
-		"docker backend: Docker Engine endpoint (unix://, tcp:// or http://)")
+	dockerHost := flag.String("docker-host", os.Getenv("MUDFLAPS_DOCKER_HOST"),
+		"docker backend: Docker Engine endpoint (unix://, tcp:// or http://; default $DOCKER_HOST, or "+docker.DefaultHost+")")
 	dockerPrefix := flag.String("docker-prefix", envOr("MUDFLAPS_DOCKER_PREFIX", dockerDefaults.Prefix),
 		"docker backend: prefix of every network, container and volume name")
 	dockerNamespace := flag.String("docker-namespace", envOr("MUDFLAPS_DOCKER_NAMESPACE", dockerDefaults.Namespace),

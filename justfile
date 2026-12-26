@@ -24,7 +24,7 @@ race:
     go test -race {{pkg}}
 
 # Run the docker backend's integration tests against the local Docker daemon
-# (MUDFLAPS_DOCKER_HOST to point elsewhere). They build a FROM scratch image
+# (MUDFLAPS_DOCKER_HOST or DOCKER_HOST to point elsewhere). They build a FROM scratch image
 # and pull nothing.
 test-docker:
     go test -tags docker -count=1 -run Integration ./internal/backend/docker/ ./internal/server/

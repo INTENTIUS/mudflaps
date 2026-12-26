@@ -26,7 +26,7 @@ var (
 
 // Config configures the docker backend.
 type Config struct {
-	// Host is the Engine endpoint (DefaultHost when empty).
+	// Host is the Engine endpoint (HostFromEnv's when empty).
 	Host string
 	// Prefix starts the name of every network, container and volume mudflaps
 	// creates.
@@ -125,7 +125,7 @@ func ParseSharedContainers(s string) ([]SharedContainer, error) {
 
 // DefaultConfig is the configuration used when nothing is overridden.
 func DefaultConfig() Config {
-	return Config{Host: DefaultHost, Prefix: "mudflaps-", Namespace: "default", Platform: "linux/amd64",
+	return Config{Prefix: "mudflaps-", Namespace: "default", Platform: "linux/amd64",
 		PingInterval: DefaultPingInterval, PingFailures: DefaultPingFailures}
 }
 
@@ -204,7 +204,11 @@ type Backend struct {
 func Open(ctx context.Context, cfg Config, st *store.Store, clk clock.Clock, log *slog.Logger) (*Backend, error) {
 	def := DefaultConfig()
 	if cfg.Host == "" {
-		cfg.Host = def.Host
+		host, err := HostFromEnv()
+		if err != nil {
+			return nil, err
+		}
+		cfg.Host = host
 	}
 	if cfg.Prefix == "" {
 		cfg.Prefix = def.Prefix
