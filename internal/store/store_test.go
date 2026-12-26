@@ -170,6 +170,45 @@ func TestClonedMachinePortsAreIsolated(t *testing.T) {
 	}
 }
 
+// TestClonedCertificatesAreIsolated: a returned certificate must not alias the
+// stored one's entries or their issued lists, and an empty list stays empty.
+func TestClonedCertificatesAreIsolated(t *testing.T) {
+	s := New()
+	if _, err := s.CreateApp(flaps.App{Name: "demo"}); err != nil {
+		t.Fatalf("CreateApp: %v", err)
+	}
+	cert := flaps.CertificateDetailResponse{
+		Hostname: "www.example.com",
+		Certificates: []flaps.CertificateDetail{{
+			Source: "fly",
+			Status: flaps.CertificateActive,
+			Issued: []flaps.IssuedCertInfo{{Type: "ecdsa"}},
+		}},
+	}
+	stored, err := s.SetCertificate("demo", cert)
+	if err != nil {
+		t.Fatalf("SetCertificate: %v", err)
+	}
+	cert.Certificates[0].Issued[0].Type = "MUTATED"
+	stored.Certificates[0].Status = "MUTATED"
+	got, _ := s.GetCertificate("demo", "www.example.com")
+	got.Certificates[0].Issued[0].Type = "MUTATED"
+	list, _ := s.ListCertificates("demo")
+	list[0].Certificates[0].Issued = nil
+
+	got, _ = s.GetCertificate("demo", "www.example.com")
+	if e := got.Certificates[0]; e.Status != flaps.CertificateActive || len(e.Issued) != 1 || e.Issued[0].Type != "ecdsa" {
+		t.Fatalf("stored certificate aliased: %+v", e)
+	}
+
+	if _, err := s.SetCertificate("demo", flaps.CertificateDetailResponse{Hostname: "new.example.com", Certificates: []flaps.CertificateDetail{}}); err != nil {
+		t.Fatalf("SetCertificate: %v", err)
+	}
+	if got, _ := s.GetCertificate("demo", "new.example.com"); got.Certificates == nil {
+		t.Fatal("an empty certificates list came back nil")
+	}
+}
+
 func TestMachineMountsRoundTrip(t *testing.T) {
 	s := New()
 	if _, err := s.CreateApp(flaps.App{Name: "demo"}); err != nil {

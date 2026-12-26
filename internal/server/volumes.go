@@ -3,9 +3,12 @@ package server
 import (
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
+	"strconv"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/backend"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/store"
@@ -25,6 +28,7 @@ func (s *Server) listVolumes(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusNotFound, "app not found")
 		return
 	}
+	vols = s.withDestroyedVolumes(r.PathValue("app"), vols)
 	page, next := paginate(vols, func(v flaps.Volume) string { return v.ID }, p)
 	if next != "" {
 		w.Header().Set(NextCursorHeader, next)
@@ -44,6 +48,10 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Name == "" {
 		s.writeError(w, http.StatusBadRequest, "name is required")
+		return
+	}
+	if msg := deprecatedRegion(req.Region); msg != "" {
+		s.writeError(w, http.StatusBadRequest, msg)
 		return
 	}
 	size := 1
@@ -79,6 +87,8 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		AutoBackupEnabled: autoBackup,
 		CreatedAt:         s.clk.Now().UTC().Format(time.RFC3339Nano),
 		HostStatus:        flaps.HostStatusOK,
+		// A volume restored from a snapshot has the snapshot's filesystem.
+		Initialized: req.SnapshotID != nil && *req.SnapshotID != "",
 	}
 	policy := store.UniqueZoneForName // require_unique_zone defaults to true
 	switch {
@@ -97,11 +107,23 @@ func (s *Server) createVolume(w http.ResponseWriter, r *http.Request) {
 		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
 		return
 	}
+	if snap, ok := s.backend.(backend.Snapshotter); ok && req.SnapshotID != nil && *req.SnapshotID != "" {
+		if err := snap.RestoreVolume(r.Context(), app, created, *req.SnapshotID); err != nil {
+			_ = s.backend.DestroyVolume(r.Context(), app, created)
+			_, _ = s.store.DeleteVolume(app, created.ID)
+			s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, created)
 }
 
 func (s *Server) getVolume(w http.ResponseWriter, r *http.Request) {
 	v, err := s.store.GetVolume(r.PathValue("app"), r.PathValue("vol"))
+	if d, ok := s.destroyedVolume(r.PathValue("app"), r.PathValue("vol")); ok && errors.Is(err, store.ErrVolumeNotFound) {
+		writeJSON(w, http.StatusOK, d)
+		return
+	}
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
@@ -130,8 +152,8 @@ func (s *Server) updateVolume(w http.ResponseWriter, r *http.Request) {
 }
 
 // extendVolume handles PUT .../volumes/{vol}/extend: grow a volume, never
-// shrink it. A volume attached to a machine reports needs_restart, the path a
-// client must handle when the filesystem cannot grow online.
+// shrink it. As on Fly, needs_restart is true when the volume is attached to a
+// machine that is not started: a started machine's filesystem grows online.
 func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
 	app, vol := r.PathValue("app"), r.PathValue("vol")
 	var req flaps.ExtendVolumeRequest
@@ -160,30 +182,49 @@ func (s *Server) extendVolume(w http.ResponseWriter, r *http.Request) {
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, flaps.ExtendVolumeResponse{Volume: updated, NeedsRestart: updated.AttachedMachine != nil})
+	// The machine is read after the volume, outside UpdateVolume's lock. One
+	// that is gone meanwhile no longer holds the volume.
+	needsRestart := false
+	if updated.AttachedMachine != nil {
+		m, err := s.store.GetMachine(app, *updated.AttachedMachine)
+		needsRestart = err == nil && m.State != flaps.StateStarted
+	}
+	writeJSON(w, http.StatusOK, flaps.ExtendVolumeResponse{Volume: updated, NeedsRestart: needsRestart})
 }
 
 // listVolumeSnapshots handles GET .../volumes/{vol}/snapshots: the volume's
 // snapshots that have not expired, oldest first.
 func (s *Server) listVolumeSnapshots(w http.ResponseWriter, r *http.Request) {
-	snaps, err := s.store.ListSnapshots(r.PathValue("app"), r.PathValue("vol"), s.clk.Now())
+	now := s.clk.Now()
+	snaps, err := s.store.ListSnapshots(r.PathValue("app"), r.PathValue("vol"), now)
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, snaps)
+	writeJSON(w, http.StatusOK, snapshotPhases(snaps, now))
 }
 
 // createVolumeSnapshot handles POST .../volumes/{vol}/snapshots: take a
 // snapshot now, kept for the volume's snapshot_retention days. It answers 200
-// with no body, as the spec does.
+// with the backup record Fly sends (the spec documents no body), whose
+// graph_id is the snapshot's ID. A backend.Snapshotter copies the data and
+// gives the size and digest; otherwise the snapshot is a record only.
+//
+// A volume attached to a machine that has never started on it has no
+// filesystem yet, and Fly refuses it with 400. Whether Fly refuses a volume no
+// machine mounts is not known; mudflaps takes its snapshot.
 func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 	app, vol := r.PathValue("app"), r.PathValue("vol")
 	v, err := s.store.GetVolume(app, vol)
 	if s.handleVolumeLookup(w, err) || s.handleHostDown(w, checkHost("volume", v.HostStatus)) {
 		return
 	}
+	if v.AttachedMachine != nil && !v.Initialized {
+		s.writeError(w, http.StatusBadRequest, "invalid_argument: unable to perform backup against uninitialized volume")
+		return
+	}
 	now := s.clk.Now()
 	days := v.SnapshotRetention
+	expiresAt := now.Add(time.Duration(days) * 24 * time.Hour)
 	snap := flaps.VolumeSnapshot{
 		ID:            id.Snapshot(),
 		VolumeSize:    v.SizeGb,
@@ -192,11 +233,48 @@ func (s *Server) createVolumeSnapshot(w http.ResponseWriter, r *http.Request) {
 		Status:        "created",
 		RetentionDays: &days,
 	}
-	err = s.store.CreateSnapshot(app, vol, snap, now.Add(time.Duration(days)*24*time.Hour))
+	snap.Delay, _ = s.delay(app, store.SnapshotDelay)
+	if b, ok := s.backend.(backend.Snapshotter); ok {
+		size, digest, err := b.SnapshotVolume(r.Context(), app, v, snap.ID, expiresAt)
+		if err != nil {
+			s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
+			return
+		}
+		snap.Size, snap.Digest = int(size), digest
+	}
+	err = s.store.CreateSnapshot(app, vol, snap, expiresAt)
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
-	w.WriteHeader(http.StatusOK)
+	a, err := s.store.GetApp(app)
+	if err != nil {
+		s.writeError(w, http.StatusNotFound, "app not found")
+		return
+	}
+	// As on Fly, the record is that of a backup just started ("prepare",
+	// sizes still 0), even though mudflaps has already taken it. Its numeric
+	// IDs are mudflaps' own.
+	writeJSON(w, http.StatusOK, flaps.CreateVolumeSnapshotResponse{Msg: flaps.VolumeBackupMsg{Backup: flaps.VolumeBackup{
+		ID:              numericID(snap.ID),
+		AppID:           strconv.FormatInt(a.InternalNumericID, 10),
+		VolumeID:        numericID(v.ID),
+		State:           "prepare",
+		Type:            "BACKUP_TYPE_ON_DEMAND",
+		CreatedAt:       snap.CreatedAt,
+		UpdatedAt:       snap.CreatedAt,
+		GraphID:         snap.ID,
+		SizeBytes:       "0",
+		RetentionDays:   "0",
+		VolumeSizeBytes: "0",
+	}}})
+}
+
+// numericID gives an ID a stable decimal number, for the records where Fly
+// shows its internal numeric IDs.
+func numericID(s string) string {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(s))
+	return strconv.FormatUint(h.Sum64()>>1, 10)
 }
 
 // errVolumeNotLarger rejects an extend that would not grow the volume.
@@ -205,6 +283,12 @@ var errVolumeNotLarger = errors.New("volume would not grow")
 func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	app, vol := r.PathValue("app"), r.PathValue("vol")
 	v, err := s.store.GetVolume(app, vol)
+	if d, ok := s.destroyedVolume(app, vol); ok && errors.Is(err, store.ErrVolumeNotFound) {
+		// Deleted already: Fly answers it again, and nothing is destroyed twice.
+		d.State = volumeDestroyed
+		writeJSON(w, http.StatusOK, d)
+		return
+	}
 	if s.handleVolumeLookup(w, err) {
 		return
 	}
@@ -227,6 +311,8 @@ func (s *Server) deleteVolume(w http.ResponseWriter, r *http.Request) {
 	if s.handleVolumeHeld(w, err) || s.handleVolumeLookup(w, err) {
 		return
 	}
+	s.keepDestroyedVolume(app, deleted)
+	deleted.State = volumeDestroyed // as Fly answers
 	writeJSON(w, http.StatusOK, deleted)
 }
 

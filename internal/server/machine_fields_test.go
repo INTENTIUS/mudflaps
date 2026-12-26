@@ -3,6 +3,7 @@ package server
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -50,6 +51,28 @@ func TestMachineVersion(t *testing.T) {
 	h.mustJSON(body, &updated)
 	if updated.Version == m.Version || updated.Version != updated.InstanceID {
 		t.Fatalf("after update: version %q, instance_id %q; want a new, equal pair", updated.Version, updated.InstanceID)
+	}
+}
+
+// TestCreateNeedsAnImage: as on Fly, a machine without an image is refused, and
+// not made.
+func TestCreateNeedsAnImage(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	for name, req := range map[string]map[string]any{
+		"an empty image": {"region": "fra", "skip_launch": true, "config": map[string]any{"image": ""}},
+		"no image":       {"config": map[string]any{"env": map[string]string{"A": "1"}}},
+		"no config":      {"region": "fra"},
+	} {
+		code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", req, nil)
+		if got := strings.TrimSpace(string(body)); code != http.StatusBadRequest || got != `{"error":"config.image required"}` {
+			t.Errorf("create with %s = %d %s, want Fly's 400", name, code, got)
+		}
+	}
+	if _, body := h.do(http.MethodGet, "/v1/apps/demo/machines", nil, nil); strings.TrimSpace(string(body)) != "[]" {
+		t.Errorf("machines after the refusals = %s, want none", body)
 	}
 }
 
@@ -134,5 +157,58 @@ func TestMachineChecksFromConfig(t *testing.T) {
 	_, body = h.do(http.MethodGet, "/v1/apps/plain/machines/"+plain.ID, nil, nil)
 	if raw := decodeAny(t, body).(map[string]any); raw["checks"] != nil {
 		t.Fatalf("machine without checks = %s, want no checks member", body)
+	}
+}
+
+// TestMachineEventsOnTheWire: machine reads carry the events of what was asked
+// and of what happened, newest first and 5 at most, as Fly's do.
+func TestMachineEventsOnTheWire(t *testing.T) {
+	h := newHarness(t)
+	m := h.createStartedMachine("demo")
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/stop", nil, nil); code != http.StatusOK {
+		t.Fatalf("stop: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	_, body := h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID, nil, nil)
+	var got flaps.Machine
+	h.mustJSON(body, &got)
+	if h := history(got.Events); h != "promote pending flyd, launch created user, start started flyd, stop stopping user, exit stopped flyd" {
+		t.Fatalf("events = %s, want the newest five", h)
+	}
+}
+
+// TestMinSecretsVersion: a machine may ask for any secrets version the app has
+// reached; a newer one is refused with 412.
+func TestMinSecretsVersion(t *testing.T) {
+	h := newHarness(t)
+	m := h.createStartedMachine("demo")
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/secrets/TOKEN", flaps.SetAppSecretRequest{Value: "x"}, nil)
+	if code != http.StatusCreated {
+		t.Fatalf("set secret: %d %s", code, body)
+	}
+	var set flaps.SetAppSecretResp
+	h.mustJSON(body, &set)
+
+	ok, ahead := set.Version, set.Version+1
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx"}, MinSecretsVersion: &ok, SkipSecrets: true,
+	}, nil); code != http.StatusOK {
+		t.Fatalf("create with the current secrets version = %d %s", code, body)
+	}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx"}, MinSecretsVersion: &ahead,
+	}, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("create with a future secrets version = %d %s, want 412", code, body)
+	}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID, flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx:2"}, MinSecretsVersion: &ahead,
+	}, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("update with a future secrets version = %d %s, want 412", code, body)
+	}
+	_, body = h.do(http.MethodGet, "/v1/apps/demo/machines", nil, nil)
+	for _, m := range decodeAny(t, body).([]any) {
+		if raw := m.(map[string]any); raw["min_secrets_version"] != nil || raw["skip_secrets"] != nil {
+			t.Fatalf("machine = %v, the secrets fields are not on the wire", raw)
+		}
 	}
 }

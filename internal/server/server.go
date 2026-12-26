@@ -4,11 +4,13 @@
 package server
 
 import (
+	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
@@ -21,6 +23,7 @@ import (
 	"github.com/intentius/mudflaps/internal/id"
 	"github.com/intentius/mudflaps/internal/lease"
 	"github.com/intentius/mudflaps/internal/machine"
+	"github.com/intentius/mudflaps/internal/oidc"
 	"github.com/intentius/mudflaps/internal/store"
 )
 
@@ -49,6 +52,7 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/machines/{id}/uncordon",
 	"GET /v1/apps/{app}/machines/{id}/wait",
 	"GET /v1/apps/{app}/machines/{id}/versions",
+	"GET /v1/apps/{app}/machines/{id}/events",
 	"GET /v1/apps/{app}/machines/{id}/metadata",
 	"POST /v1/apps/{app}/machines/{id}/metadata/{key}",
 	"DELETE /v1/apps/{app}/machines/{id}/metadata/{key}",
@@ -78,17 +82,27 @@ var implementedPaths = []string{
 	"POST /v1/apps/{app}/machines/{id}/signal",
 	"POST /v1/apps/{app}/machines/{id}/exec",
 	"GET /v1/apps/{app}/machines/{id}/ps",
+	"POST /v1/tokens/oidc",
+	"GET /api/v1/apps/{app}/logs",
 	"GET /v1/platform/regions",
 	"GET /v1/orgs/{org_slug}/machines",
 	"GET /v1/orgs/{org_slug}/volumes",
 }
 
-// controlPaths are mudflaps' own routes under /_mudflaps/: not part of the
-// Machines API, they inject conditions a client must handle.
+// controlPaths are mudflaps' own routes under /_mudflaps/, not part of the
+// Machines API: they inject conditions a client must handle, or stand in for
+// another of Fly's services.
 var controlPaths = []string{
 	"GET /_mudflaps/health",
 	"PUT /_mudflaps/apps/{app}/machines/{id}/host_status",
+	"DELETE /_mudflaps/apps/{app}/machines/{id}/host_status",
 	"PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status",
+	"DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status",
+	"GET /_mudflaps/apps/{app}/delays",
+	"PUT /_mudflaps/apps/{app}/delays",
+	"DELETE /_mudflaps/apps/{app}/delays",
+	"GET /_mudflaps/oidc/{org}/.well-known/openid-configuration",
+	"GET /_mudflaps/oidc/{org}/.well-known/jwks",
 }
 
 // unimplementedPaths is empty: every documented Machines endpoint mudflaps
@@ -103,10 +117,51 @@ type Options struct {
 	Logger   *slog.Logger
 	Delays   machine.Delays
 	LeaseTTL time.Duration
-	// Backend names what realizes machines, volumes and apps (see
-	// BackendNames); empty selects backend.Memory. Delays only applies to the
-	// memory backend.
-	Backend string
+	// UpdatePromoteDelay makes a machine update asynchronous, as on Fly: for
+	// this long the machine keeps its version and config and reads replacing,
+	// then the new version takes over and is replaced as usual. Zero (the
+	// default) swaps the version within the update request.
+	UpdatePromoteDelay time.Duration
+	// Backend opens what realizes machines, volumes and apps, on the server's
+	// store and clock; nil is the memory backend, the only one Delays applies
+	// to. BackendName is the name the health endpoint reports for it.
+	Backend     BackendOpener
+	BackendName string
+	// VolumeDestroyDelay keeps a deleted volume readable, as Fly does: a GET
+	// reads waiting_for_detach (the list scheduling_destroy) for this long,
+	// then pending_destroy, until it is forgotten a day after the delete, and
+	// a second delete answers it again. Zero (the default) forgets it at once.
+	VolumeDestroyDelay time.Duration
+	// SnapshotDelay shows a volume snapshot as Fly's list does while it is
+	// taken: waiting, then running, and created only this long after the
+	// request (see snapshotPhases). Zero (the default) lists it created at
+	// once. The data are taken at once either way.
+	SnapshotDelay time.Duration
+	// CertificateIssueDelay, when set, issues every ACME certificate that long
+	// after it was requested (zero: at once), as if its DNS had validated.
+	// Unset, certificates stay pending: nothing validates DNS here.
+	CertificateIssueDelay *time.Duration
+	// CreatedSettleDelay, when set, moves a machine created with skip_launch
+	// from created to stopped that long after its creation (zero: at once),
+	// as Fly does, and a start of a created machine is then refused with 412.
+	// Unset, such a machine stays created and a start boots it.
+	CreatedSettleDelay *time.Duration
+	// SecretsVersionRate makes the secrets version, which all apps share, grow
+	// by this many a second besides the one of each change, as on Fly (about 8
+	// there). An update that asks for a version still to come then waits for
+	// it, replacing. Zero (the default) moves it only with the changes, and
+	// such an update is refused.
+	SecretsVersionRate float64
+	// SecretsWait holds a read of the secrets that asks for a min_version not
+	// reached yet for up to this long before it gives up, as Fly does (29 s
+	// there). Zero (the default) gives up at once.
+	SecretsWait time.Duration
+	// OIDCIssuer is the URL the issuers of the machines' OIDC tokens are under,
+	// one per organization (default DefaultOIDCIssuer). Whoever verifies a token
+	// must reach OIDCPath of this server there. OIDCKey signs the tokens; nil
+	// makes one for this run.
+	OIDCIssuer string
+	OIDCKey    *rsa.PrivateKey
 }
 
 // Server holds the mudflaps state and serves the API.
@@ -118,30 +173,127 @@ type Server struct {
 	leases      *lease.Manager
 	backend     backend.Backend
 	backendName string
+	oidc        *oidc.Issuer
 	leaseTTL    time.Duration
-	mux         *http.ServeMux
+	// delays are the ones Options sets for every app (see delay).
+	delays store.Delays
+	mux    *http.ServeMux
 }
 
-// backendNames lists the backends Open accepts, the default first.
-var backendNames = []string{backend.Memory}
-
-// BackendNames returns the names Options.Backend accepts, the default first.
-func BackendNames() []string { return slices.Clone(backendNames) }
+// BackendOpener opens a backend that settles machines in st. The server calls it
+// once its options are known to be valid, and closes the backend if it is an
+// io.Closer.
+type BackendOpener func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error)
 
 // Open constructs a Server, filling in sensible defaults for any zero option.
-// It fails if opts.Backend names no known backend.
+// It fails if an option is invalid or the backend does not open.
 func Open(opts Options) (*Server, error) {
 	opts = withDefaults(opts)
-	st := store.New()
-	var be backend.Backend
-	switch opts.Backend {
-	case backend.Memory:
-		be = machine.NewAdvancer(st, opts.Clock, opts.Delays, opts.Logger)
-	default:
-		return nil, fmt.Errorf("unknown backend %q (available: %s)", opts.Backend, strings.Join(backendNames, ", "))
+	if opts.UpdatePromoteDelay < 0 {
+		return nil, fmt.Errorf("negative update promote delay %s", opts.UpdatePromoteDelay)
 	}
-	return newServer(opts, st, be), nil
+	if d := opts.CertificateIssueDelay; d != nil && *d < 0 {
+		return nil, fmt.Errorf("negative certificate issue delay %s", *d)
+	}
+	if d := opts.CreatedSettleDelay; d != nil && *d < 0 {
+		return nil, fmt.Errorf("negative created settle delay %s", *d)
+	}
+	st := store.New()
+	if opts.SnapshotDelay < 0 {
+		return nil, fmt.Errorf("negative snapshot delay %s", opts.SnapshotDelay)
+	}
+	if r := opts.SecretsVersionRate; !(r >= 0) || math.IsInf(r, 1) {
+		return nil, fmt.Errorf("invalid secrets version rate %v", r)
+	}
+	if opts.SecretsVersionRate > 0 {
+		st.MoveSecretsVersion(opts.Clock, opts.SecretsVersionRate)
+	}
+	if opts.SecretsWait < 0 {
+		return nil, fmt.Errorf("negative secrets wait %s", opts.SecretsWait)
+	}
+	if opts.VolumeDestroyDelay < 0 {
+		return nil, fmt.Errorf("negative volume destroy delay %s", opts.VolumeDestroyDelay)
+	}
+	issuer, err := oidc.New(opts.OIDCIssuer, opts.OIDCKey)
+	if err != nil {
+		return nil, err
+	}
+	be, err := opts.Backend(st, opts.Clock, opts.Logger)
+	if err != nil {
+		return nil, fmt.Errorf("%s backend: %w", opts.BackendName, err)
+	}
+	s := newServer(opts, st, be)
+	s.oidc = issuer
+	if api, ok := be.(backend.APIServer); ok {
+		api.SetAPIHandler(s.Handler())
+	}
+	return s, nil
 }
+
+// StartMachine starts a stopped (or created, or failed) machine, or resumes a
+// suspended one, for the proxy's autostart: what POST .../start does, without
+// the lease check, and without an event of the request: Fly's source of those
+// its proxy makes is not known. A machine already started or on its way is left
+// alone; one being stopped or destroyed cannot be started.
+func (s *Server) StartMachine(app, id string) error {
+	start := false
+	_, err := s.store.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		switch m.State {
+		case flaps.StateStarted, flaps.StateCreating, flaps.StateStarting, flaps.StateRestarting,
+			flaps.StateReplacing, flaps.StateUpdating:
+			return nil
+		case flaps.StateStopped, flaps.StateSuspended, flaps.StateCreated, flaps.StateFailed:
+			m.State, start = flaps.StateStarting, true
+			return nil
+		default:
+			return fmt.Errorf("machine %s is %s and cannot be started", m.ID, m.State)
+		}
+	})
+	if err != nil || !start {
+		return err
+	}
+	s.touch(app, id)
+	s.backend.Start(app, id)
+	return nil
+}
+
+// StopMachine stops a started machine, or suspends it, for the proxy's
+// autostop: what POST .../stop or .../suspend does, without the lease check and
+// the event of the request (see StartMachine). A machine that is not started is
+// left alone.
+func (s *Server) StopMachine(app, id string, suspend bool) error {
+	transient := flaps.StateStopping
+	if suspend {
+		transient = flaps.StateSuspending
+	}
+	stop := false
+	_, err := s.store.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if m.State != flaps.StateStarted {
+			return nil
+		}
+		if err := checkHost("machine", m.HostStatus); err != nil {
+			return err
+		}
+		m.State, stop = transient, true
+		return nil
+	})
+	if err != nil || !stop {
+		return err
+	}
+	s.touch(app, id)
+	if suspend {
+		s.backend.Suspend(app, id)
+	} else {
+		s.backend.Stop(app, id, flaps.StopOptions{})
+	}
+	return nil
+}
+
+// Store returns the server's state, which mudflaps' Fly Proxy routes by.
+func (s *Server) Store() *store.Store { return s.store }
 
 // New is Open for options known to be valid, such as in tests: it panics if
 // Open fails.
@@ -163,8 +315,9 @@ func newServer(opts Options, st *store.Store, be backend.Backend) *Server {
 		store:       st,
 		leases:      lease.New(opts.Clock),
 		backend:     be,
-		backendName: opts.Backend,
+		backendName: opts.BackendName,
 		leaseTTL:    opts.LeaseTTL,
+		delays:      optionDelays(opts),
 	}
 	s.routes()
 	return s
@@ -187,10 +340,27 @@ func withDefaults(opts Options) Options {
 	if opts.LeaseTTL <= 0 {
 		opts.LeaseTTL = lease.DefaultTTL
 	}
-	if opts.Backend == "" {
-		opts.Backend = backend.Memory
+	if opts.OIDCIssuer == "" {
+		opts.OIDCIssuer = DefaultOIDCIssuer
+	}
+	if opts.Backend == nil {
+		delays := opts.Delays
+		opts.Backend = func(st *store.Store, clk clock.Clock, log *slog.Logger) (backend.Backend, error) {
+			return machine.NewAdvancer(st, clk, delays, log), nil
+		}
+		opts.BackendName = backend.Memory
 	}
 	return opts
+}
+
+// Close releases the backend: it stops its background work and waits for
+// operations in flight. What the backend created (containers, networks,
+// volumes) stays.
+func (s *Server) Close() error {
+	if c, ok := s.backend.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
 }
 
 // Handler returns the HTTP handler for the server.
@@ -220,6 +390,7 @@ func (s *Server) routes() {
 	mux.HandleFunc("GET /v1/apps/{app}/machines/{id}/ps", s.psMachine)
 	mux.HandleFunc("GET /v1/apps/{app}/machines/{id}/wait", s.waitMachine)
 	mux.HandleFunc("GET /v1/apps/{app}/machines/{id}/versions", s.machineVersions)
+	mux.HandleFunc("GET /v1/apps/{app}/machines/{id}/events", s.machineEvents)
 
 	mux.HandleFunc("GET /v1/apps/{app}/machines/{id}/metadata", s.getMetadata)
 	mux.HandleFunc("POST /v1/apps/{app}/machines/{id}/metadata/{key}", s.setMetadata)
@@ -261,9 +432,20 @@ func (s *Server) routes() {
 
 	mux.HandleFunc("GET /v1/platform/regions", s.platformRegions)
 
+	mux.HandleFunc("GET /api/v1/apps/{app}/logs", s.appLogs)
+
+	mux.HandleFunc("POST /v1/tokens/oidc", s.createOIDCToken)
+	mux.HandleFunc("GET "+OIDCPath+"/{org}/.well-known/openid-configuration", s.oidcDiscovery)
+	mux.HandleFunc("GET "+OIDCPath+"/{org}/.well-known/jwks", s.oidcKeys)
+
 	mux.HandleFunc("GET /_mudflaps/health", s.health)
 	mux.HandleFunc("PUT /_mudflaps/apps/{app}/machines/{id}/host_status", s.injectMachineHostStatus)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/machines/{id}/host_status", s.withdrawMachineHostStatus)
 	mux.HandleFunc("PUT /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.injectVolumeHostStatus)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/volumes/{vol}/host_status", s.withdrawVolumeHostStatus)
+	mux.HandleFunc("GET /_mudflaps/apps/{app}/delays", s.appDelays)
+	mux.HandleFunc("PUT /_mudflaps/apps/{app}/delays", s.injectDelays)
+	mux.HandleFunc("DELETE /_mudflaps/apps/{app}/delays", s.withdrawDelays)
 
 	// Endpoints on the roadmap answer honestly with 501 so a client can tell
 	// "not built yet" from "wrong URL".
@@ -326,6 +508,10 @@ func (s *Server) createApp(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, http.StatusCreated, app)
+		return
+	}
+	if !flaps.ValidAppName(name) {
+		s.writeError(w, http.StatusUnprocessableEntity, flaps.InvalidNameMessage)
 		return
 	}
 	network := req.Network
@@ -410,6 +596,22 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
+	if req.Config == nil || req.Config.Image == "" {
+		s.writeError(w, http.StatusBadRequest, "config.image required")
+		return
+	}
+	if s.rejectConfig(w, req.Config) {
+		return
+	}
+	// What Fly does with a create that asks for secrets still to come has not
+	// been measured: it is refused.
+	if _, refusal := s.secretsDue(app, req.MinSecretsVersion); s.handleFailedPrecondition(w, refusal) {
+		return
+	}
+	if msg := deprecatedRegion(req.Region); msg != "" {
+		s.writeError(w, http.StatusBadRequest, msg)
+		return
+	}
 	now := s.clk.Now().UTC().Format(time.RFC3339Nano)
 	instance := id.Instance()
 	// A skip_launch machine is created but not booted, so it rests directly in
@@ -429,9 +631,19 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:  now,
 		Versions:   []flaps.MachineVersion{{InstanceID: instance, State: initialState}},
 		HostStatus: flaps.HostStatusOK,
+
+		MinSecretsVersion: req.MinSecretsVersion,
+		SkipSecrets:       req.SkipSecrets,
 	}
+	asked := s.clk.Now()
+	m.AddEvent(flaps.NewEvent(asked, flaps.EventLaunch, flaps.EventStatusPending, nil))
+	m.AddEvent(flaps.PromoteEvent(asked, flaps.EventStatusPending, ""))
+	m.AddEvent(flaps.RequestEvent(asked, flaps.EventLaunch, string(flaps.StateCreated), nil))
 	if m.Name == "" {
 		m.Name = "machine-" + m.ID
+	}
+	if d, ok := s.delay(app, store.CreatedSettleDelay); ok && req.SkipLaunch {
+		m.SettleDelay = &d
 	}
 	created, err := s.store.CreateMachine(app, m)
 	if s.handleVolumeHeld(w, err) {
@@ -453,6 +665,8 @@ func (s *Server) createMachine(w http.ResponseWriter, r *http.Request) {
 	}
 	if !req.SkipLaunch {
 		s.backend.Create(app, created.ID)
+	} else if d := m.SettleDelay; d != nil {
+		s.clk.AfterFunc(*d, func() { s.settleCreated(app, created.ID) })
 	}
 	writeJSON(w, http.StatusOK, created)
 }
@@ -500,13 +714,48 @@ func (s *Server) machineVersions(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, versions)
 }
 
+// defaultEventsLimit is how many events machineEvents lists without a limit.
+const defaultEventsLimit = 20
+
+// machineEvents lists a machine's events, newest first: as on Fly, only those
+// of its current version, so an update starts the list anew. ?limit= asks for
+// up to flaps.MaxMachineEvents of them; as on Fly, more is refused and 0 is no
+// limit at all.
+func (s *Server) machineEvents(w http.ResponseWriter, r *http.Request) {
+	limit := defaultEventsLimit
+	if raw := r.URL.Query().Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		switch {
+		case err != nil:
+			s.writeError(w, http.StatusBadRequest, "invalid limit: it must be a number")
+			return
+		case n < 0 || n > flaps.MaxMachineEvents:
+			s.writeError(w, http.StatusBadRequest, fmt.Sprintf(
+				"invalid_argument: invalid ListMachineEventsRequest.Limit: value must be inside range (0, %d]", flaps.MaxMachineEvents))
+			return
+		case n > 0:
+			limit = n
+		}
+	}
+	m, err := s.store.GetMachine(r.PathValue("app"), r.PathValue("id"))
+	if s.handleLookupError(w, err) {
+		return
+	}
+	events := m.VersionEvents()
+	writeJSON(w, http.StatusOK, events[:min(len(events), limit)])
+}
+
 // errVersionMismatch rejects an update whose current_version is no longer the
 // machine's version.
 var errVersionMismatch = errors.New("current_version does not match the machine's version")
 
 // updateMachine applies a new config and churns the instance_id (version
 // churn). A current_version that is no longer the machine's rejects it with
-// 409, changing nothing.
+// 409, changing nothing. With skip_launch the new version is not booted: a
+// machine that never booted stays created, with nothing to replace, and any
+// other is replaced and rests in stopped. Without it, as on Fly, the new
+// version boots only if the machine was running: one that is created,
+// stopped or suspended is replaced and rests in stopped.
 func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
@@ -519,48 +768,179 @@ func (s *Server) updateMachine(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	// Version churn is synchronous, matching flaps: minting the new version and
-	// marking the previous one replaced is part of the update response, not a
-	// later async step. Only the boot (replacing -> started) is deferred to the
-	// advancer, so a client can immediately
-	// GET .../wait?instance_id=<new>&state=started.
+	if s.rejectConfig(w, req.Config) {
+		return
+	}
+	secretsIn, noSecrets := s.secretsDue(app, req.MinSecretsVersion)
+	if secretsIn == 0 && s.handleFailedPrecondition(w, noSecrets) {
+		return
+	}
+	// By default version churn is synchronous, matching flaps: minting the new
+	// version and marking the previous one replaced is part of the update
+	// response, and only the replacement (replacing -> started, or stopped) is
+	// deferred to the backend, so a client can immediately GET
+	// .../wait?instance_id=<new>&state=started. With an UpdatePromoteDelay the
+	// update is asynchronous, as on Fly: the response carries the new version,
+	// created, while the machine keeps the old one, replacing, until
+	// promoteUpdate swaps them. So is, whatever the delay, one that asks for a
+	// secrets version still to come: it is promoted when that one is due, as
+	// it stood at the request.
 	newInstance := id.Instance()
+	asked := s.clk.Now()
+	now := asked.UTC().Format(time.RFC3339Nano)
+	promoteDelay, _ := s.delay(app, store.UpdatePromoteDelay)
+	promoteDelay = max(promoteDelay, secretsIn)
+	launch, deferred := false, false
 	updated, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
 		if err := checkHost("machine", m.HostStatus); err != nil {
 			return err
 		}
-		if req.CurrentVersion != "" && req.CurrentVersion != m.InstanceID {
+		// While an update waits to be promoted its version is the machine's
+		// latest, though reads still show the old one: as on Fly, a second
+		// update that names that one is refused.
+		latest := m.InstanceID
+		if m.Pending != nil {
+			latest = m.Pending.InstanceID
+		}
+		if req.CurrentVersion != "" && req.CurrentVersion != latest {
 			return errVersionMismatch
 		}
-		if req.Config != nil {
-			m.Config = req.Config
+		from := m.State
+		if m.Pending != nil {
+			from = m.Pending.From
 		}
-		if req.Name != "" {
-			m.Name = req.Name
+		state := flaps.StateReplacing
+		if req.SkipLaunch && from == flaps.StateCreated {
+			if noSecrets != nil { // nothing is replaced, so nothing waits
+				return noSecrets
+			}
+			state = flaps.StateCreated
 		}
-		if n := len(m.Versions); n > 0 {
-			m.Versions[n-1].State = flaps.StateReplaced
+		launch = !req.SkipLaunch && !restsAfterUpdate[from]
+		m.AddEvent(flaps.UpdateRequestEvent(asked, newInstance))
+		launched := m.LaunchEvents(asked, newInstance)
+		if promoteDelay > 0 && state == flaps.StateReplacing {
+			m.Pending = &flaps.PendingUpdate{InstanceID: newInstance, Request: req, From: from, Launch: launched}
+			m.State = flaps.StateReplacing
+			m.UpdatedAt = now
+			deferred = true
+			return nil
 		}
-		m.InstanceID = newInstance
-		m.State = flaps.StateReplacing
-		m.Versions = append(m.Versions, flaps.MachineVersion{
-			InstanceID: newInstance,
-			State:      flaps.StateReplacing,
-		})
-		// Set UpdatedAt in the same mutation so the response reflects it (not a
-		// later touch that the returned snapshot would miss).
-		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
+		m.Pending = nil
+		applyVersion(m, req, newInstance, state, asked, launched)
 		return nil
 	})
 	if errors.Is(err, errVersionMismatch) {
 		s.writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	if s.handleHostDown(w, err) || s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
+	if s.handleFailedPrecondition(w, err) || s.handleHostDown(w, err) || s.handleVolumeHeld(w, err) || s.handleLookupError(w, err) {
 		return
 	}
-	s.backend.Update(app, mID)
+	if deferred {
+		s.clk.AfterFunc(promoteDelay, func() { s.promoteUpdate(app, mID, newInstance) })
+		writeJSON(w, http.StatusOK, pendingVersion(updated))
+		return
+	}
+	if updated.State == flaps.StateReplacing {
+		s.backend.Update(app, mID, launch)
+	}
 	writeJSON(w, http.StatusOK, updated)
+}
+
+// applyVersion makes req the machine's version: its config, name and secrets
+// settings, the new instance_id and state, with the previous version marked
+// replaced. It starts with the events in launched, and its promotion, now.
+// UpdatedAt is set in the same mutation, so the response reflects it (not a
+// later touch that the returned snapshot would miss).
+func applyVersion(m *flaps.Machine, req flaps.CreateMachineRequest, instance string, state flaps.MachineState, now time.Time, launched []flaps.MachineEvent) {
+	previous := m.InstanceID
+	if req.Config != nil {
+		m.Config = req.Config
+	}
+	if req.Name != "" {
+		m.Name = req.Name
+	}
+	m.MinSecretsVersion, m.SkipSecrets = req.MinSecretsVersion, req.SkipSecrets
+	if n := len(m.Versions); n > 0 {
+		m.Versions[n-1].State = flaps.StateReplaced
+	}
+	m.InstanceID = instance
+	m.State = state
+	m.Versions = append(m.Versions, flaps.MachineVersion{
+		InstanceID: instance,
+		State:      state,
+	})
+	for _, ev := range launched {
+		m.AddEvent(ev)
+	}
+	m.AddEvent(flaps.PromoteEvent(now, string(flaps.StateCreated), previous))
+	m.UpdatedAt = now.UTC().Format(time.RFC3339Nano)
+}
+
+// pendingVersion is what Fly answers to an update it has not promoted yet: the
+// new version, created, with the events it starts with, while reads still show
+// the old one.
+func pendingVersion(m flaps.Machine) flaps.Machine {
+	p := m.Pending
+	m.InstanceID, m.State, m.Events = p.InstanceID, flaps.StateCreated, nil
+	for _, ev := range p.Launch {
+		m.AddEvent(ev)
+	}
+	if p.Request.Config != nil {
+		m.Config = p.Request.Config
+	}
+	if p.Request.Name != "" {
+		m.Name = p.Request.Name
+	}
+	return m
+}
+
+// errStalePromotion marks a promotion whose update is no longer pending: a
+// later update replaced it, or the machine is being destroyed.
+var errStalePromotion = errors.New("the update is no longer pending")
+
+// promoteUpdate ends an update's promote delay: its version becomes the
+// machine's, as a synchronous update would have made it, and the backend
+// replaces the machine. A machine that is gone, being destroyed, or whose
+// update a later one replaced is left alone. If the new version cannot take
+// over (another machine has taken a volume it mounts meanwhile), the machine
+// keeps its version and goes back to the state it had.
+func (s *Server) promoteUpdate(app, mID, instance string) {
+	launch := false
+	_, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		p := m.Pending
+		if p == nil || p.InstanceID != instance || m.State == flaps.StateDestroying {
+			return errStalePromotion
+		}
+		m.Pending = nil
+		launch = !p.Request.SkipLaunch && !restsAfterUpdate[p.From]
+		applyVersion(m, p.Request, p.InstanceID, flaps.StateReplacing, s.clk.Now(), p.Launch)
+		return nil
+	})
+	if err == nil {
+		s.backend.Update(app, mID, launch)
+		return
+	}
+	s.log.Debug("update promotion skipped", "app", app, "machine", mID, "err", err)
+	if errors.Is(err, errStalePromotion) {
+		return
+	}
+	_, _ = s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if m.Pending != nil && m.Pending.InstanceID == instance {
+			m.State, m.Pending = m.Pending.From, nil
+		}
+		return nil
+	})
+}
+
+// restsAfterUpdate are the states from which an update does not boot the new
+// version even without skip_launch: on Fly it rests in stopped, and a start
+// boots it. From any other state the new version boots.
+var restsAfterUpdate = map[flaps.MachineState]bool{
+	flaps.StateCreated:   true,
+	flaps.StateStopped:   true,
+	flaps.StateSuspended: true,
 }
 
 // destroyableWithoutForce are the states a machine can be destroyed from
@@ -627,37 +1007,86 @@ func (s *Server) deleteMachine(w http.ResponseWriter, r *http.Request) {
 func (s *Server) startMachine(w http.ResponseWriter, r *http.Request) {
 	// Start returns a MachineStartResponse (with the previous state), matching
 	// fly-go/flaps.
-	if prev, ok := s.transition(w, r, flaps.StateStarting, s.backend.Start); ok {
+	if prev, ok := s.transition(w, r, flaps.StateStarting, startRequested, startable, s.backend.Start); ok {
 		writeJSON(w, http.StatusOK, flaps.MachineStartResponse{Status: "ok", PreviousState: string(prev)})
 	}
 }
 
+// okResponse is what Fly answers to a stop, a restart or a suspension it takes.
+type okResponse struct {
+	OK bool `json:"ok"`
+}
+
+// stopMachine stops a machine as the optional body says, or else as
+// config.stop_config does.
 func (s *Server) stopMachine(w http.ResponseWriter, r *http.Request) {
-	// Accept the optional StopMachineInput (signal/timeout). mudflaps doesn't
-	// model real signals, but honoring the documented body shape means a client
-	// that sends one isn't rejected.
 	var in flaps.StopMachineInput
 	if r.ContentLength != 0 && !decodeJSON(w, r, &in) {
 		return
 	}
-	if _, ok := s.transition(w, r, flaps.StateStopping, s.backend.Stop); ok {
-		writeJSON(w, http.StatusOK, struct{}{})
+	how, err := stopOptions(in.Signal, in.Timeout)
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	stop := func(app, id string) { s.backend.Stop(app, id, how) }
+	if _, ok := s.transition(w, r, flaps.StateStopping, stopRequested, stoppable, stop); ok {
+		writeJSON(w, http.StatusOK, okResponse{true})
 	}
 }
 
+// restartSignal is what a restart stops a machine with when it names no signal:
+// on Fly SIGINT, whatever config.stop_config says.
+const restartSignal = "SIGINT"
+
+// restartMachine restarts a started or stopped machine; from any other state
+// Fly refuses it with 412, and so does mudflaps. As on Fly the machine reads
+// starting until it is started again, and the answer is {"ok": true}.
 func (s *Server) restartMachine(w http.ResponseWriter, r *http.Request) {
-	// force_stop is accepted (mudflaps settles instantly regardless).
-	_ = r.URL.Query().Get("force_stop")
-	if _, ok := s.transition(w, r, flaps.StateRestarting, s.backend.Restart); ok {
-		writeJSON(w, http.StatusOK, struct{}{})
+	// force_stop is accepted and ignored: what it changes on Fly has not been
+	// measured.
+	q := r.URL.Query()
+	how, err := stopOptions(defaultString(q.Get("signal"), restartSignal), q.Get("timeout"))
+	if err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
+	restart := func(app, id string) { s.backend.Restart(app, id, how) }
+	if _, ok := s.transition(w, r, flaps.StateStarting, restartRequested, restartable, restart); ok {
+		writeJSON(w, http.StatusOK, okResponse{true})
+	}
+}
+
+// stopSignals are the signals the spec lets a stop or a restart name.
+var stopSignals = []string{"SIGHUP", "SIGINT", "SIGQUIT", "SIGKILL", "SIGUSR1", "SIGUSR2", "SIGTERM"}
+
+// stopOptions reads the signal and the timeout of a stop or a restart, a Go
+// duration or a number of seconds. A timeout of zero is no timeout: it is what
+// fly-go sends with every stop when it is given none.
+func stopOptions(signal, timeout string) (flaps.StopOptions, error) {
+	how := flaps.StopOptions{Signal: signal}
+	if signal != "" && !slices.Contains(stopSignals, signal) {
+		return how, fmt.Errorf("invalid signal %q: it must be one of %s", signal, strings.Join(stopSignals, ", "))
+	}
+	if timeout == "" {
+		return how, nil
+	}
+	d, err := time.ParseDuration(timeout)
+	if n, notNumber := strconv.Atoi(timeout); notNumber == nil {
+		d, err = time.Duration(n)*time.Second, nil
+	}
+	if err != nil || d < 0 {
+		return how, fmt.Errorf("invalid timeout %q: it must be a duration or a number of seconds", timeout)
+	}
+	how.Timeout = d
+	return how, nil
 }
 
 // suspendMachine moves a machine suspending -> suspended. Resume is a normal
 // start.
 func (s *Server) suspendMachine(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.transition(w, r, flaps.StateSuspending, s.backend.Suspend); ok {
-		writeJSON(w, http.StatusOK, struct{}{})
+	if _, ok := s.transition(w, r, flaps.StateSuspending, suspensionRequested, nil, s.backend.Suspend); ok {
+		writeJSON(w, http.StatusOK, okResponse{true})
 	}
 }
 
@@ -723,7 +1152,10 @@ func (s *Server) signalMachine(w http.ResponseWriter, r *http.Request) {
 }
 
 // execMachine handles POST .../exec. The backend runs the command (the memory
-// backend echoes it with exit 0, see machine.Advancer.Exec).
+// backend echoes it with exit 0, see machine.Advancer.Exec). A machine that is
+// not started is refused with 412 before the backend sees it, as Fly refuses a
+// suspended one; so is a command whose executable does not exist, once the
+// backend says so.
 func (s *Server) execMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	var in flaps.MachineExecRequest
@@ -741,7 +1173,15 @@ func (s *Server) execMachine(w http.ResponseWriter, r *http.Request) {
 	if s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
 		return
 	}
+	if m.State != flaps.StateStarted {
+		s.writeError(w, http.StatusPreconditionFailed, "failed_precondition: machine not running")
+		return
+	}
 	res, err := s.backend.Exec(r.Context(), app, mID, in)
+	if errors.Is(err, backend.ErrExecNotFound) {
+		s.writeError(w, http.StatusPreconditionFailed, "failed_precondition: "+err.Error())
+		return
+	}
 	if err != nil {
 		s.writeError(w, http.StatusInternalServerError, "backend: "+err.Error())
 		return
@@ -750,11 +1190,16 @@ func (s *Server) execMachine(w http.ResponseWriter, r *http.Request) {
 }
 
 // psMachine handles GET .../ps with the backend's process list (the memory
-// backend reports a single pid-1 init).
+// backend reports a single pid-1 init). As on Fly, a machine being replaced is
+// refused, though its old version may still run; the answer is that of exec.
 func (s *Server) psMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	m, err := s.store.GetMachine(app, mID)
 	if s.handleLookupError(w, err) || s.handleHostDown(w, checkHost("machine", m.HostStatus)) {
+		return
+	}
+	if m.State == flaps.StateReplacing {
+		s.writeError(w, http.StatusPreconditionFailed, "failed_precondition: machine not running")
 		return
 	}
 	procs, err := s.backend.Ps(r.Context(), app, mID)
@@ -765,11 +1210,109 @@ func (s *Server) psMachine(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, procs)
 }
 
-// transition sets a transient state and schedules the advance to rest. It
-// returns the machine's previous state and whether it succeeded; on failure it
-// has already written the error response, and the caller writes the success
-// body (which differs per endpoint).
-func (s *Server) transition(w http.ResponseWriter, r *http.Request, transient flaps.MachineState, advance func(app, id string)) (flaps.MachineState, bool) {
+// failedPrecondition is an operation refused because of the machine's state:
+// it answers 412 with Fly's failed_precondition message.
+type failedPrecondition string
+
+func (e failedPrecondition) Error() string { return "failed_precondition: " + string(e) }
+
+// restartable is Fly's precondition of a restart.
+func restartable(m *flaps.Machine) error {
+	if m.State == flaps.StateStarted || m.State == flaps.StateStopped {
+		return nil
+	}
+	return failedPrecondition("unable to restart machine, not currently started or stopped")
+}
+
+// startable is Fly's precondition of a start, where created is a phase: a
+// created machine with a SettleDelay cannot be started until it has settled in
+// stopped. Nor can one whose update still waits to be promoted. Once promoted, a
+// machine still replacing can: Fly never shows a new version there, and a client
+// that has seen it expects to start it.
+func startable(m *flaps.Machine) error {
+	if m.State == flaps.StateCreated && m.SettleDelay != nil {
+		return failedPrecondition("unable to start machine from current state: 'created'")
+	}
+	if m.State == flaps.StateReplacing && m.Pending != nil {
+		return failedPrecondition("machine getting replaced, refusing to start. Retry the start request after the replacement finishes")
+	}
+	return nil
+}
+
+// errIgnored marks a request that succeeds without doing anything.
+var errIgnored = errors.New("the request changes nothing")
+
+// stoppable ignores the stop of a machine in the pause between a crash and its
+// restart: Fly takes it, records nothing, and the restart policy starts the
+// machine again all the same.
+func stoppable(m *flaps.Machine) error {
+	if m.AwaitingRestart() {
+		return errIgnored
+	}
+	return nil
+}
+
+// settleCreated moves a machine created with skip_launch to stopped, with an
+// update event and its version, as Fly does a few seconds after the create;
+// an update with skip_launch meanwhile leaves it created, with a new version,
+// and it settles all the same. A machine that has left created is left alone
+// (none comes back to it), but one being replaced is looked at again a delay
+// later (never sooner than createdSettleRecheck, so that a delay of 0s does
+// not spin while the update runs): the update may still leave it created.
+func (s *Server) settleCreated(app, mID string) {
+	again := false
+	m, err := s.store.UpdateMachine(app, mID, func(m *flaps.Machine) error {
+		if m.State == flaps.StateReplacing {
+			again = true
+			return nil
+		}
+		if m.State != flaps.StateCreated {
+			return nil
+		}
+		m.SetState(flaps.StateStopped)
+		m.AddEvent(flaps.NewEvent(s.clk.Now(), flaps.EventUpdate, string(flaps.StateStopped), nil))
+		return nil
+	})
+	if err != nil {
+		s.log.Debug("created settle skipped", "app", app, "machine", mID, "err", err)
+		return
+	}
+	if again {
+		s.clk.AfterFunc(max(*m.SettleDelay, createdSettleRecheck), func() { s.settleCreated(app, mID) })
+	}
+}
+
+// createdSettleRecheck is the shortest wait before settleCreated looks again at
+// a machine being replaced.
+const createdSettleRecheck = 250 * time.Millisecond
+
+// The events of what the API asks of a machine. A restart reads stopping, though
+// the machine itself reads starting (see restartMachine).
+func startRequested(at time.Time) flaps.MachineEvent {
+	return flaps.RequestEvent(at, flaps.EventStart, string(flaps.StateStarting), nil)
+}
+
+func stopRequested(at time.Time) flaps.MachineEvent {
+	reason := ""
+	return flaps.RequestEvent(at, flaps.EventStop, string(flaps.StateStopping), &flaps.EventRequest{Reason: &reason})
+}
+
+func restartRequested(at time.Time) flaps.MachineEvent {
+	return flaps.RequestEvent(at, flaps.EventRestart, string(flaps.StateStopping), nil)
+}
+
+func suspensionRequested(at time.Time) flaps.MachineEvent {
+	return flaps.RequestEvent(at, flaps.EventSuspension, string(flaps.StateSuspending), nil)
+}
+
+// transition sets a transient state, records the event asked makes of the
+// request, and schedules the advance to rest. allowed, when not nil, vets the
+// machine as it is (after its host): an error that is a failedPrecondition
+// answers 412 and changes nothing, and errIgnored succeeds, changing nothing
+// either. It returns the machine's previous state and whether it succeeded; on
+// failure it has already written the error response, and the caller writes the
+// success body (which differs per endpoint).
+func (s *Server) transition(w http.ResponseWriter, r *http.Request, transient flaps.MachineState, asked func(time.Time) flaps.MachineEvent, allowed func(*flaps.Machine) error, advance func(app, id string)) (flaps.MachineState, bool) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	if s.rejectIfLeased(w, r, app, mID) {
 		return "", false
@@ -783,10 +1326,19 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request, transient fl
 			return err
 		}
 		prev = m.State
+		if allowed != nil {
+			if err := allowed(m); err != nil {
+				return err
+			}
+		}
 		m.State = transient
+		m.AddEvent(asked(s.clk.Now()))
 		return nil
 	})
-	if s.handleHostDown(w, err) || s.handleLookupError(w, err) {
+	if errors.Is(err, errIgnored) {
+		return prev, true
+	}
+	if s.handleFailedPrecondition(w, err) || s.handleHostDown(w, err) || s.handleLookupError(w, err) {
 		return "", false
 	}
 	s.touch(app, mID)
@@ -795,13 +1347,18 @@ func (s *Server) transition(w http.ResponseWriter, r *http.Request, transient fl
 }
 
 // waitMachine blocks until the machine reaches the requested state or the
-// (clamped) timeout elapses, in which case it returns 408.
+// (clamped) timeout elapses, in which case it returns 408. A wait for the
+// machine's current version ends with 409, as on Fly, when an update replaces
+// that version before the state is reached.
 func (s *Server) waitMachine(w http.ResponseWriter, r *http.Request) {
 	app, mID := r.PathValue("app"), r.PathValue("id")
 	// fly-go sends `state` repeated (any match satisfies the wait) and the
-	// version filter as `version`; accept `instance_id` too for spec
-	// completeness.
-	states := r.URL.Query()["state"]
+	// version filter as `version`; accept comma-separated states and
+	// `instance_id` too, as in the spec.
+	var states []string
+	for _, v := range r.URL.Query()["state"] {
+		states = append(states, strings.Split(v, ",")...)
+	}
 	if len(states) == 0 {
 		states = []string{string(flaps.StateStarted)}
 	}
@@ -816,13 +1373,17 @@ func (s *Server) waitMachine(w http.ResponseWriter, r *http.Request) {
 	// fake clock. The poll interval below stays real time — it only paces how
 	// often state is re-checked.
 	deadline := s.clk.Now().Add(timeout)
+	// waitingOnCurrent: the version waited for was the machine's current one
+	// when the wait began. A version already replaced then is left to time
+	// out, as before: what Fly answers there has not been measured.
+	waitingOnCurrent, first := false, true
 	for {
 		m, err := s.store.GetMachine(app, mID)
 		switch {
 		case errors.Is(err, store.ErrMachineNotFound):
 			// A destroyed machine that has been reaped counts as destroyed.
 			if slices.Contains(states, string(flaps.StateDestroyed)) {
-				writeJSON(w, http.StatusOK, flaps.WaitResponse{OK: true})
+				writeJSON(w, http.StatusOK, flaps.WaitResponse{OK: true, State: flaps.StateDestroyed})
 				return
 			}
 			s.writeError(w, http.StatusNotFound, "machine not found")
@@ -831,12 +1392,24 @@ func (s *Server) waitMachine(w http.ResponseWriter, r *http.Request) {
 			s.writeError(w, http.StatusNotFound, "app not found")
 			return
 		}
-		if slices.Contains(states, string(m.State)) && (wantVersion == "" || wantVersion == m.InstanceID) {
-			writeJSON(w, http.StatusOK, flaps.WaitResponse{OK: true})
+		if first {
+			waitingOnCurrent, first = wantVersion != "" && wantVersion == m.InstanceID, false
+		}
+		if waitSatisfied(states, m.State) && (wantVersion == "" || wantVersion == m.InstanceID) {
+			reached := flaps.WaitResponse{OK: true, State: m.State, Version: m.InstanceID}
+			if len(m.Events) > 0 {
+				reached.EventID = m.Events[0].ID
+			}
+			writeJSON(w, http.StatusOK, reached)
+			return
+		}
+		if waitingOnCurrent && m.InstanceID != wantVersion {
+			s.writeError(w, http.StatusConflict, "aborted: machine version was replaced while waiting for desired state, "+strings.Join(states, "|"))
 			return
 		}
 		if s.clk.Now().After(deadline) {
-			s.writeError(w, http.StatusRequestTimeout, "timeout waiting for machine to reach "+strings.Join(states, "|"))
+			s.writeError(w, http.StatusRequestTimeout, fmt.Sprintf(
+				"deadline_exceeded: machine failed to reach desired state, %s, currently %s", strings.Join(states, "|"), m.State))
 			return
 		}
 		select {
@@ -845,6 +1418,21 @@ func (s *Server) waitMachine(w http.ResponseWriter, r *http.Request) {
 		case <-time.After(waitPollInterval):
 		}
 	}
+}
+
+// settledStates are the states a wait for "settled" accepts: the resting ones
+// but created, which on Fly is still on its way to stopped or started.
+var settledStates = map[flaps.MachineState]bool{
+	flaps.StateStarted:   true,
+	flaps.StateStopped:   true,
+	flaps.StateSuspended: true,
+	flaps.StateFailed:    true,
+}
+
+// waitSatisfied reports whether a machine in state ends a wait for states:
+// one of them, or "settled" and a settled state.
+func waitSatisfied(states []string, state flaps.MachineState) bool {
+	return slices.Contains(states, string(state)) || (slices.Contains(states, "settled") && settledStates[state])
 }
 
 // ---- metadata ----
@@ -880,6 +1468,7 @@ func (s *Server) setMetadata(w http.ResponseWriter, r *http.Request) {
 			m.Config.Metadata = map[string]string{}
 		}
 		m.Config.Metadata[key] = req.Value
+		m.AddEvent(flaps.NewEvent(s.clk.Now(), flaps.EventMetadataUpdate, string(m.State), nil))
 		return nil
 	})
 	if s.handleLookupError(w, err) {
@@ -1076,6 +1665,20 @@ func (s *Server) rejectIfLeased(w http.ResponseWriter, r *http.Request, app, mID
 	return false
 }
 
+// rejectConfig returns true (and has written a 400) when the backend cannot run
+// a machine with cfg.
+func (s *Server) rejectConfig(w http.ResponseWriter, cfg *flaps.MachineConfig) bool {
+	c, ok := s.backend.(backend.ConfigChecker)
+	if !ok || cfg == nil {
+		return false
+	}
+	if err := c.CheckConfig(cfg); err != nil {
+		s.writeError(w, http.StatusBadRequest, err.Error())
+		return true
+	}
+	return false
+}
+
 // rejectIfTerminal returns true (and has written a 400) when the machine is
 // being destroyed or has been destroyed, so a mutating op cannot resurrect it.
 // A missing machine is left to the caller's own lookup (which returns 404).
@@ -1097,6 +1700,38 @@ func (s *Server) touch(app, mID string) {
 		m.UpdatedAt = s.clk.Now().UTC().Format(time.RFC3339Nano)
 		return nil
 	})
+}
+
+// secretsDue tells a create or an update that asks for minVersion of the secrets
+// how long that takes to come: zero if it is there already. Until then refusal
+// is the 412 of a request that cannot wait for it, and wait is zero if the
+// version does not come on its own.
+func (s *Server) secretsDue(app string, minVersion *uint64) (wait time.Duration, refusal error) {
+	if minVersion == nil {
+		return 0, nil
+	}
+	current, err := s.store.SecretsVersion(app)
+	if err != nil || *minVersion <= current {
+		return 0, nil
+	}
+	refusal = failedPrecondition(fmt.Sprintf(
+		"min_secrets_version %d is newer than the secrets version %d", *minVersion, current))
+	wait, comes := s.store.SecretsVersionIn(*minVersion)
+	if comes && wait == 0 { // it has come just now
+		return 0, nil
+	}
+	return wait, refusal
+}
+
+// handleFailedPrecondition writes a 412 when err is a failedPrecondition and
+// reports whether it wrote a response.
+func (s *Server) handleFailedPrecondition(w http.ResponseWriter, err error) bool {
+	var fp failedPrecondition
+	if !errors.As(err, &fp) {
+		return false
+	}
+	s.writeError(w, http.StatusPreconditionFailed, fp.Error())
+	return true
 }
 
 // handleVolumeHeld writes a 412 failed_precondition when err says a machine

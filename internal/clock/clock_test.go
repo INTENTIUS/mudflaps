@@ -73,3 +73,21 @@ func TestRealClockNow(t *testing.T) {
 		t.Fatal("real AfterFunc did not fire")
 	}
 }
+
+func TestFakePending(t *testing.T) {
+	f := NewFake(time.Time{})
+	if f.Pending() != 0 {
+		t.Fatal("a new fake clock has pending callbacks")
+	}
+	f.AfterFunc(time.Second, func() {})
+	stopped := f.AfterFunc(time.Second, func() {})
+	f.AfterFunc(time.Hour, func() {})
+	stopped.Stop()
+	if got := f.Pending(); got != 2 {
+		t.Fatalf("Pending = %d, want 2", got)
+	}
+	f.Advance(time.Minute)
+	if got := f.Pending(); got != 1 {
+		t.Fatalf("Pending after the first fired = %d, want 1", got)
+	}
+}

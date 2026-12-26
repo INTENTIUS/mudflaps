@@ -3,7 +3,7 @@
 ## Run with Docker
 
 ```sh
-docker run --rm -p 4280:4280 ghcr.io/intentius/mudflaps:latest
+docker run --rm -p 127.0.0.1:4280:4280 ghcr.io/intentius/mudflaps:latest
 ```
 
 ## Run with Go
@@ -14,13 +14,14 @@ mudflaps
 ```
 
 By default mudflaps listens on `:4280`, echoing Fly's internal
-`_api.internal:4280`. Change it with `-addr` or the `MUDFLAPS_ADDR` environment
+`_api.internal:4280`, and with the [docker backend](docker-backend.md) on
+`127.0.0.1:4280`. Change it with `-addr` or the `MUDFLAPS_ADDR` environment
 variable:
 
 ```sh
-mudflaps -addr :8080
+mudflaps -addr 127.0.0.1:8080
 # or
-MUDFLAPS_ADDR=:8080 mudflaps
+MUDFLAPS_ADDR=127.0.0.1:8080 mudflaps
 ```
 
 ## Choose a backend
@@ -34,10 +35,30 @@ mudflaps -backend memory
 MUDFLAPS_BACKEND=memory mudflaps
 ```
 
-`memory` is the default and currently the only backend: nothing runs behind a
-machine, states advance on short timers, and `exec`/`ps`/`signal` answer
-deterministically. An unknown name stops mudflaps at startup with the list of
+`memory` is the default: nothing runs behind a machine, states advance on short
+timers, and `exec`/`ps`/`signal` answer deterministically. `docker` runs each
+machine as a real container on a Docker Engine; see
+[The docker backend](docker-backend.md) for its configuration and how to run it
+in a container. An unknown name stops mudflaps at startup with the list of
 available backends.
+
+## Issue certificates
+
+Nothing validates DNS here, so an ACME certificate
+(`POST /v1/apps/{app}/certificates/acme`) stays `pending_validation` by
+default. To test a client that waits for its certificate, have mudflaps issue
+certificates after a delay with `-certificate-issue-delay` or the
+`MUDFLAPS_CERTIFICATE_ISSUE_DELAY` environment variable, a Go duration:
+
+```sh
+mudflaps -certificate-issue-delay 5s
+# or, issued at once:
+MUDFLAPS_CERTIFICATE_ISSUE_DELAY=0s mudflaps
+```
+
+A certificate turns `active` and `configured` once the delay has passed since
+it was requested; [Fidelity](fidelity.md#certificates) shows its shape.
+A duration that does not parse, or a negative one, stops mudflaps at startup.
 
 ## Point a client at it
 
@@ -65,7 +86,7 @@ MID=$(curl -s -X POST "$BASE/v1/apps/demo/machines" \
 
 # Block until it is running.
 curl -s "$BASE/v1/apps/demo/machines/$MID/wait?state=started"
-# => {"ok":true}
+# => {"ok":true,"state":"started","event_id":"…","version":"…"}
 
 # Inspect it.
 curl -s "$BASE/v1/apps/demo/machines/$MID" | jq '{id, state, instance_id}'

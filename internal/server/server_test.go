@@ -6,12 +6,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/machine"
 )
 
 type harness struct {
@@ -22,8 +24,16 @@ type harness struct {
 
 func newHarness(t *testing.T) *harness {
 	t.Helper()
+	return newHarnessWith(t, Options{})
+}
+
+// newHarnessWith is newHarness with options of the test's own; the version
+// and the fake clock are the harness's.
+func newHarnessWith(t *testing.T, opts Options) *harness {
+	t.Helper()
 	clk := clock.NewFake(time.Time{})
-	s := New(Options{Version: "test", Clock: clk})
+	opts.Version, opts.Clock = "test", clk
+	s := New(opts)
 	ts := httptest.NewServer(s.Handler())
 	t.Cleanup(ts.Close)
 	return &harness{t: t, ts: ts, clk: clk}
@@ -314,6 +324,222 @@ func TestUpdateReturnsNewInstanceIDSynchronously(t *testing.T) {
 	}
 }
 
+// TestUpdateWithSkipLaunch: an update with skip_launch records the new version
+// without booting it. A machine that has run is replaced and rests in
+// stopped, with an update event and no launch; one that never booted stays
+// created.
+func TestUpdateWithSkipLaunch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		from       string // "started", "stopped" or "created"
+		transient  flaps.MachineState
+		wantResult flaps.MachineState
+	}{
+		{"started", "started", flaps.StateReplacing, flaps.StateStopped},
+		{"stopped", "stopped", flaps.StateReplacing, flaps.StateStopped},
+		{"never booted", "created", flaps.StateCreated, flaps.StateCreated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarness(t)
+			var m flaps.Machine
+			if tc.from == "created" {
+				if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{AppName: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+					t.Fatalf("create app = %d %s", code, body)
+				}
+				_, body := h.do(http.MethodPost, "/v1/apps/demo/machines",
+					flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx"}, SkipLaunch: true}, nil)
+				h.mustJSON(body, &m)
+			} else {
+				m = h.createStartedMachine("demo")
+			}
+			if tc.from == "stopped" {
+				if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/stop", nil, nil); code != http.StatusOK {
+					t.Fatalf("stop = %d %s", code, body)
+				}
+				h.clk.Advance(time.Hour)
+			}
+
+			code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID,
+				flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}, SkipLaunch: true}, nil)
+			if code != http.StatusOK {
+				t.Fatalf("update = %d %s", code, body)
+			}
+			var resp flaps.Machine
+			h.mustJSON(body, &resp)
+			if resp.State != tc.transient || resp.InstanceID == m.InstanceID {
+				t.Fatalf("update response: state %q instance %q, want %q and a new instance", resp.State, resp.InstanceID, tc.transient)
+			}
+
+			h.clk.Advance(time.Hour)
+			_, body = h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID, nil, nil)
+			var got flaps.Machine
+			h.mustJSON(body, &got)
+			if got.State != tc.wantResult || got.InstanceID != resp.InstanceID || got.Config.Image != "nginx:2" {
+				t.Fatalf("after update: state %q instance %q image %q, want %q, %q, nginx:2",
+					got.State, got.InstanceID, got.Config.Image, tc.wantResult, resp.InstanceID)
+			}
+			if tc.from != "created" {
+				if ev := got.Events[0]; ev.Type != flaps.EventUpdate || ev.Status != string(flaps.StateStopped) {
+					t.Fatalf("last event = %+v, want update/stopped", ev)
+				}
+			}
+			launches := func(events []flaps.MachineEvent) (n int) {
+				for _, ev := range events {
+					if ev.Type == flaps.EventLaunch {
+						n++
+					}
+				}
+				return n
+			}
+			if launches(got.Events) != launches(resp.Events) {
+				t.Fatalf("the update launched the machine: %+v", got.Events)
+			}
+			code, _ = h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID+"/wait?state="+string(tc.wantResult)+"&instance_id="+resp.InstanceID+"&timeout=5", nil, nil)
+			if code != http.StatusOK {
+				t.Fatalf("wait %s on the new instance = %d", tc.wantResult, code)
+			}
+		})
+	}
+}
+
+// TestStartWhileReplaced: a machine started while an update with skip_launch
+// still replaces it does not read stopped on the way to started: a client that
+// polls it would take the new version for one that ended at once.
+func TestStartWhileReplaced(t *testing.T) {
+	h := newHarness(t)
+	m := h.createStartedMachine("demo")
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	path := "/v1/apps/demo/machines/" + m.ID
+	var updated flaps.Machine
+	h.ok(http.MethodPost, path, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}, SkipLaunch: true}, &updated)
+	h.clk.Advance(machine.DefaultDelays().Update / 2)
+	h.ok(http.MethodPost, path+"/start", nil, nil)
+
+	h.clk.Advance(machine.DefaultDelays().Update / 2) // the replacement ends
+	if got := h.getMachine("demo", m.ID); got.State != flaps.StateStarting {
+		t.Fatalf("state once replaced = %s, want starting", got.State)
+	}
+	h.clk.Advance(machine.DefaultDelays().Start)
+	if got := h.getMachine("demo", m.ID); got.State != flaps.StateStarted || got.InstanceID != updated.InstanceID {
+		t.Fatalf("machine in the end = %s at %s, want started at %s", got.State, got.InstanceID, updated.InstanceID)
+	}
+	if got := history(h.events("demo", m.ID, "")); !strings.HasSuffix(got, "promote created flyd, start starting user, start started flyd") {
+		t.Fatalf("events = %s, want the start alone after the promotion", got)
+	}
+
+	// A start the update came after does not count: the machine rests.
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	h.ok(http.MethodPost, path+"/start", nil, nil)
+	h.clk.Advance(machine.DefaultDelays().Start / 2)
+	h.ok(http.MethodPost, path, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:3"}, SkipLaunch: true}, &updated)
+	h.clk.Advance(time.Hour)
+	if got := h.getMachine("demo", m.ID); got.State != flaps.StateStopped || got.InstanceID != updated.InstanceID {
+		t.Fatalf("machine updated after its start = %s at %s, want stopped at %s", got.State, got.InstanceID, updated.InstanceID)
+	}
+}
+
+// TestStartWhileAnUpdateWaits: as on Fly, a start is refused while an update
+// waits to be promoted and the machine reads replacing, at its old version. It
+// changes nothing, and one sent again after the replacement boots the new
+// version.
+func TestStartWhileAnUpdateWaits(t *testing.T) {
+	const wait = 10 * time.Second // 80 secrets versions, at 8 a second
+	for _, tc := range []struct {
+		name       string
+		delay      time.Duration
+		secrets    uint64
+		skipLaunch bool
+		rests      flaps.MachineState
+	}{
+		{"promote delay", wait, 0, true, flaps.StateStopped},
+		{"promote delay, launching", wait, 0, false, flaps.StateStarted},
+		{"secrets to come", 0, 80, true, flaps.StateStopped},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newHarnessWith(t, Options{SecretsVersionRate: 8, UpdatePromoteDelay: tc.delay})
+			m := h.createStartedMachine("demo")
+			path := "/v1/apps/demo/machines/" + m.ID
+			req := flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}, SkipLaunch: tc.skipLaunch}
+			if tc.secrets > 0 {
+				ahead := h.setSecret("demo", "TOKEN") + tc.secrets
+				req.MinSecretsVersion = &ahead
+			}
+			var updated flaps.Machine
+			h.ok(http.MethodPost, path, req, &updated)
+			before := h.getMachine("demo", m.ID)
+			if before.State != flaps.StateReplacing || before.InstanceID != m.InstanceID {
+				t.Fatalf("machine while the update waits = %s at %s, want replacing at %s", before.State, before.InstanceID, m.InstanceID)
+			}
+
+			const want = `{"error":"failed_precondition: machine getting replaced, refusing to start. Retry the start request after the replacement finishes"}`
+			code, body := h.do(http.MethodPost, path+"/start", nil, nil)
+			if code != http.StatusPreconditionFailed || strings.TrimSpace(string(body)) != want {
+				t.Fatalf("start = %d %s, want 412 %s", code, body, want)
+			}
+			h.clk.Advance(wait - time.Millisecond) // a start the backend was given would show by now
+			if after := h.getMachine("demo", m.ID); !reflect.DeepEqual(after, before) {
+				t.Fatalf("a refused start changed the machine:\n%+v\nwant\n%+v", after, before)
+			}
+
+			h.clk.Advance(time.Hour)
+			if got := h.getMachine("demo", m.ID); got.State != tc.rests || got.InstanceID != updated.InstanceID {
+				t.Fatalf("machine once replaced = %s at %s, want %s at %s", got.State, got.InstanceID, tc.rests, updated.InstanceID)
+			}
+			if code, body := h.do(http.MethodPost, path+"/start", nil, nil); code != http.StatusOK || !strings.Contains(string(body), `"previous_state":"`+string(tc.rests)+`"`) {
+				t.Fatalf("start once replaced = %d %s, want 200 from %s", code, body, tc.rests)
+			}
+			h.clk.Advance(time.Hour)
+			if got := h.getMachine("demo", m.ID); got.State != flaps.StateStarted || got.InstanceID != updated.InstanceID {
+				t.Fatalf("machine in the end = %s at %s, want started at %s", got.State, got.InstanceID, updated.InstanceID)
+			}
+		})
+	}
+}
+
+// TestUpdateBootsOnlyARunningMachine: as on Fly, an update without skip_launch
+// boots the new version only if the machine was started. One that is created,
+// stopped or suspended is replaced and rests in stopped with the new version,
+// and a start boots it.
+func TestUpdateBootsOnlyARunningMachine(t *testing.T) {
+	for _, tc := range []struct {
+		from, want flaps.MachineState
+	}{
+		{flaps.StateStarted, flaps.StateStarted},
+		{flaps.StateStopped, flaps.StateStopped},
+		{flaps.StateSuspended, flaps.StateStopped},
+		{flaps.StateCreated, flaps.StateStopped},
+	} {
+		t.Run(string(tc.from), func(t *testing.T) {
+			h := newHarness(t)
+			m := h.createStartedMachine("demo")
+			switch tc.from {
+			case flaps.StateStopped:
+				h.settle("demo", m.ID, "stop", flaps.StateStopped)
+			case flaps.StateSuspended:
+				h.settle("demo", m.ID, "suspend", flaps.StateSuspended)
+			case flaps.StateCreated:
+				m = h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+			}
+			code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID,
+				flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}}, nil)
+			if code != http.StatusOK {
+				t.Fatalf("update = %d %s", code, body)
+			}
+			var resp flaps.Machine
+			h.mustJSON(body, &resp)
+			h.clk.Advance(time.Hour)
+			got := h.getMachine("demo", m.ID)
+			if got.State != tc.want || got.InstanceID != resp.InstanceID || got.Config.Image != "nginx:2" {
+				t.Fatalf("after the update: state %q instance %q image %q, want %q, %q, nginx:2",
+					got.State, got.InstanceID, got.Config.Image, tc.want, resp.InstanceID)
+			}
+			if tc.want == flaps.StateStopped {
+				h.settle("demo", m.ID, "start", flaps.StateStarted)
+			}
+		})
+	}
+}
+
 // TestAcquireLeaseConflictReturnsHeldLease asserts that a second acquire on a
 // held lease returns a MachineLease envelope (status/code/message + holder), not
 // a plain error — and that the holder's nonce is never leaked.
@@ -510,6 +736,83 @@ func TestStopAndRestartAcceptInputs(t *testing.T) {
 	}
 }
 
+// machineIn creates a machine in app (which must exist) with the given request
+// and returns it as the create answered.
+func (h *harness) machineIn(app string, req flaps.CreateMachineRequest) flaps.Machine {
+	h.t.Helper()
+	if req.Config == nil {
+		req.Config = &flaps.MachineConfig{Image: "nginx"}
+	}
+	code, body := h.do(http.MethodPost, "/v1/apps/"+app+"/machines", req, nil)
+	if code != http.StatusOK {
+		h.t.Fatalf("create machine: %d %s", code, body)
+	}
+	var m flaps.Machine
+	h.mustJSON(body, &m)
+	return m
+}
+
+// getMachine reads a machine back.
+func (h *harness) getMachine(app, id string) flaps.Machine {
+	h.t.Helper()
+	code, body := h.do(http.MethodGet, "/v1/apps/"+app+"/machines/"+id, nil, nil)
+	if code != http.StatusOK {
+		h.t.Fatalf("get machine: %d %s", code, body)
+	}
+	var m flaps.Machine
+	h.mustJSON(body, &m)
+	return m
+}
+
+// settle makes a lifecycle call (an empty op is none) and lets it settle; the
+// machine must then be in want.
+func (h *harness) settle(app, id, op string, want flaps.MachineState) {
+	h.t.Helper()
+	if op != "" {
+		if code, body := h.do(http.MethodPost, "/v1/apps/"+app+"/machines/"+id+"/"+op, nil, nil); code != http.StatusOK {
+			h.t.Fatalf("%s: %d %s", op, code, body)
+		}
+	}
+	h.clk.Advance(time.Hour)
+	if got := h.getMachine(app, id).State; got != want {
+		h.t.Fatalf("state after %q = %s, want %s", op, got, want)
+	}
+}
+
+// TestRestartOnlyFromStartedOrStopped: as on Fly, a restart is refused with
+// 412 unless the machine is started or stopped — also while it is created
+// (skip_launch), still booting, or suspended — and the refusal changes nothing.
+func TestRestartOnlyFromStartedOrStopped(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	refused := func(id string, state flaps.MachineState) {
+		t.Helper()
+		code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+id+"/restart", nil, nil)
+		if code != http.StatusPreconditionFailed ||
+			!strings.Contains(string(body), "failed_precondition: unable to restart machine, not currently started or stopped") {
+			t.Fatalf("restart of a %s machine = %d %s, want 412 failed_precondition", state, code, body)
+		}
+		if got := h.getMachine("demo", id).State; got != state {
+			t.Fatalf("a refused restart moved the machine from %s to %s", state, got)
+		}
+	}
+
+	created := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	refused(created.ID, flaps.StateCreated)
+
+	m := h.machineIn("demo", flaps.CreateMachineRequest{})
+	refused(m.ID, flaps.StateCreating) // still booting
+	h.settle("demo", m.ID, "", flaps.StateStarted)
+	h.settle("demo", m.ID, "restart", flaps.StateStarted)
+	h.settle("demo", m.ID, "suspend", flaps.StateSuspended)
+	refused(m.ID, flaps.StateSuspended)
+	h.settle("demo", m.ID, "start", flaps.StateStarted)
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	h.settle("demo", m.ID, "restart", flaps.StateStarted)
+}
+
 // TestStopAcceptsDurationStringTimeout is the regression for audit H1: fly-go
 // sends `timeout` as a duration string ("0s"), and stop must accept it, not 400.
 func TestStopAcceptsDurationStringTimeout(t *testing.T) {
@@ -551,6 +854,151 @@ func TestSkipLaunchRestsInCreated(t *testing.T) {
 	h.mustJSON(body, &m)
 	if m.State != flaps.StateCreated {
 		t.Fatalf("skip_launch state after advance = %q, want created", m.State)
+	}
+}
+
+// TestCreatedStaysWithoutSettleDelay: without a CreatedSettleDelay nothing
+// changes. A skip_launch machine stays created, however long, and a start
+// boots it.
+func TestCreatedStaysWithoutSettleDelay(t *testing.T) {
+	h := newHarness(t)
+	h.createStartedMachine("demo")
+	m := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	h.clk.Advance(24 * time.Hour)
+	if got := h.getMachine("demo", m.ID).State; got != flaps.StateCreated {
+		t.Fatalf("state a day later = %q, want created", got)
+	}
+	h.settle("demo", m.ID, "start", flaps.StateStarted)
+}
+
+// TestCreatedSettlesAtOnce: with a CreatedSettleDelay of 0s the machine
+// settles in stopped at the first tick of the clock; until then it is created
+// and a start answers 412, and once stopped a start boots it.
+func TestCreatedSettlesAtOnce(t *testing.T) {
+	var zero time.Duration
+	h := newHarnessWith(t, Options{CreatedSettleDelay: &zero})
+	h.createStartedMachine("demo")
+	m := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	if m.State != flaps.StateCreated {
+		t.Fatalf("skip_launch state = %q, want created", m.State)
+	}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/start", nil, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("start of a created machine = %d %s, want 412", code, body)
+	}
+	h.clk.Advance(0)
+	if got := h.getMachine("demo", m.ID).State; got != flaps.StateStopped {
+		t.Fatalf("state with no time passed = %q, want stopped", got)
+	}
+	h.settle("demo", m.ID, "start", flaps.StateStarted)
+}
+
+// TestZeroCreatedSettleDelayDuringAnUpdate: with a CreatedSettleDelay of 0s,
+// an update that replaces the created machine before it settles is waited
+// for, without spinning, and the machine does not stay created.
+func TestZeroCreatedSettleDelayDuringAnUpdate(t *testing.T) {
+	var zero time.Duration
+	h := newHarnessWith(t, Options{CreatedSettleDelay: &zero})
+	h.createStartedMachine("demo")
+	m := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID, flaps.CreateMachineRequest{
+		Config: &flaps.MachineConfig{Image: "nginx:2"},
+	}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	switch got := h.getMachine("demo", m.ID).State; got {
+	case flaps.StateStarted, flaps.StateStopped:
+	default:
+		t.Fatalf("state after the update = %q, want it settled", got)
+	}
+}
+
+// TestCreatedSettlesToStopped: with a short CreatedSettleDelay (Fly's 3.2 s) a
+// skip_launch machine behaves as on Fly. A start answers 412 while it is
+// created; after the delay it is stopped, with an update event and the same
+// version, a wait for "settled" ends there, and a start answers 200 and boots
+// it.
+func TestCreatedSettlesToStopped(t *testing.T) {
+	delay := 3200 * time.Millisecond
+	h := newHarnessWith(t, Options{CreatedSettleDelay: &delay})
+	h.createStartedMachine("demo")
+	m := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	if m.State != flaps.StateCreated {
+		t.Fatalf("skip_launch state = %q, want created", m.State)
+	}
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/start", nil, nil)
+	if code != http.StatusPreconditionFailed || !strings.Contains(string(body), "failed_precondition: unable to start machine from current state: 'created'") {
+		t.Fatalf("start of a created machine = %d %s, want 412", code, body)
+	}
+
+	type result struct {
+		code int
+		body []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, b := h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID+"/wait?state=settled&timeout=10", nil, nil)
+		done <- result{c, b}
+	}()
+	time.Sleep(100 * time.Millisecond) // the wait has read the machine by now
+	h.clk.Advance(3 * time.Second)
+	select {
+	case res := <-done:
+		t.Fatalf("the wait for settled ended while the machine was created: %d %s", res.code, res.body)
+	default:
+	}
+	if got := h.getMachine("demo", m.ID); got.State != flaps.StateCreated {
+		t.Fatalf("state before the delay = %q, want created", got.State)
+	}
+	h.clk.Advance(200 * time.Millisecond)
+	select {
+	case res := <-done:
+		if res.code != http.StatusOK {
+			t.Fatalf("wait for settled = %d %s, want 200", res.code, res.body)
+		}
+	case <-time.After(3 * time.Second):
+		h.clk.Advance(time.Minute) // release the wait
+		t.Fatal("the wait for settled did not end at stopped")
+	}
+	got := h.getMachine("demo", m.ID)
+	if got.State != flaps.StateStopped || got.InstanceID != m.InstanceID {
+		t.Fatalf("after the delay: state %q instance %q, want stopped, %q", got.State, got.InstanceID, m.InstanceID)
+	}
+	if ev := got.Events[0]; ev.Type != flaps.EventUpdate || ev.Status != string(flaps.StateStopped) {
+		t.Fatalf("last event = %+v, want update/stopped", ev)
+	}
+	h.settle("demo", m.ID, "start", flaps.StateStarted)
+}
+
+// TestCreatedSettlesAfterAnUpdate: an update with skip_launch leaves a created
+// machine created, with a new version; it still settles in stopped once the
+// delay has passed, and a start boots it.
+func TestCreatedSettlesAfterAnUpdate(t *testing.T) {
+	delay := 3200 * time.Millisecond
+	h := newHarnessWith(t, Options{CreatedSettleDelay: &delay})
+	h.createStartedMachine("demo")
+	m := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}, SkipLaunch: true}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	got := h.getMachine("demo", m.ID)
+	if got.State != flaps.StateCreated || got.InstanceID == m.InstanceID {
+		t.Fatalf("after the update: state %q instance %q, want created with a new version", got.State, got.InstanceID)
+	}
+	h.clk.Advance(delay)
+	if got := h.getMachine("demo", m.ID); got.State != flaps.StateStopped {
+		t.Fatalf("state after the delay = %q, want stopped", got.State)
+	}
+	h.settle("demo", m.ID, "start", flaps.StateStarted)
+}
+
+// TestNegativeCreatedSettleDelay: a delay cannot be negative.
+func TestNegativeCreatedSettleDelay(t *testing.T) {
+	d := -time.Second
+	if _, err := Open(Options{CreatedSettleDelay: &d}); err == nil || !strings.Contains(err.Error(), "created settle delay") {
+		t.Fatalf("Open with a negative delay: %v, want an error", err)
 	}
 }
 
@@ -609,6 +1057,41 @@ func TestWaitHonorsVersionFilter(t *testing.T) {
 			h.clk.Advance(500 * time.Millisecond)
 			time.Sleep(2 * time.Millisecond)
 		}
+	}
+}
+
+// TestWaitAbortsWhenItsVersionIsReplaced: a wait for the machine's current
+// version that an update replaces before the state is reached answers 409, as
+// on Fly ("aborted: machine version was replaced while waiting for desired
+// state, started").
+func TestWaitAbortsWhenItsVersionIsReplaced(t *testing.T) {
+	h := newHarness(t)
+	m := h.createStartedMachine("demo")
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	version := h.getMachine("demo", m.ID).InstanceID
+
+	type result struct {
+		code int
+		body []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, b := h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID+"/wait?state=started&version="+version+"&timeout=5", nil, nil)
+		done <- result{c, b}
+	}()
+	time.Sleep(100 * time.Millisecond) // the wait has read the machine by now
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}}, nil); code != http.StatusOK {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	select {
+	case res := <-done:
+		if res.code != http.StatusConflict ||
+			!strings.Contains(string(res.body), "aborted: machine version was replaced while waiting for desired state, started") {
+			t.Fatalf("wait on a replaced version = %d %s, want 409 aborted", res.code, res.body)
+		}
+	case <-time.After(3 * time.Second):
+		h.clk.Advance(time.Minute) // release the wait
+		t.Fatal("the wait did not end when its version was replaced")
 	}
 }
 
@@ -764,6 +1247,45 @@ func TestExecMachine(t *testing.T) {
 	}
 }
 
+// TestExecNeedsARunningMachine: exec runs only in a started machine. Fly
+// answers 412 "failed_precondition: machine not running" for a suspended one;
+// mudflaps answers the same for every other state, and the backend never sees
+// the command.
+func TestExecNeedsARunningMachine(t *testing.T) {
+	h, rec := newRecordingHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	exec := func(id string) (int, []byte) {
+		return h.do(http.MethodPost, "/v1/apps/demo/machines/"+id+"/exec", flaps.MachineExecRequest{Command: []string{"true"}}, nil)
+	}
+	refused := func(id string, state flaps.MachineState) {
+		t.Helper()
+		before := len(rec.log())
+		code, body := exec(id)
+		if code != http.StatusPreconditionFailed || !strings.Contains(string(body), "failed_precondition: machine not running") {
+			t.Fatalf("exec in a %s machine = %d %s, want 412 machine not running", state, code, body)
+		}
+		if after := rec.log(); len(after) != before {
+			t.Fatalf("a refused exec reached the backend: %v", after[before:])
+		}
+	}
+
+	created := h.machineIn("demo", flaps.CreateMachineRequest{SkipLaunch: true})
+	refused(created.ID, flaps.StateCreated)
+	m := h.machineIn("demo", flaps.CreateMachineRequest{})
+	refused(m.ID, flaps.StateCreating)
+	h.settle("demo", m.ID, "", flaps.StateStarted)
+	if code, body := exec(m.ID); code != http.StatusOK {
+		t.Fatalf("exec in a started machine = %d %s, want 200", code, body)
+	}
+	h.settle("demo", m.ID, "suspend", flaps.StateSuspended)
+	refused(m.ID, flaps.StateSuspended)
+	h.settle("demo", m.ID, "start", flaps.StateStarted)
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	refused(m.ID, flaps.StateStopped)
+}
+
 // TestPsMachine covers GET .../ps: a deterministic process list.
 func TestPsMachine(t *testing.T) {
 	h := newHarness(t)
@@ -809,6 +1331,134 @@ func TestClampTimeoutFloor(t *testing.T) {
 		if got := clampTimeout(raw); got != want {
 			t.Fatalf("clampTimeout(%q) = %v, want %v", raw, got, want)
 		}
+	}
+}
+
+// TestUpdatePromotedAfterADelay: with an UpdatePromoteDelay an update is
+// asynchronous, as on Fly. The response carries the new version, created;
+// reads keep the old version and config, replacing, until the delay ends; a
+// wait for the old version then answers 409, and one for the new version
+// succeeds once it is started.
+func TestUpdatePromotedAfterADelay(t *testing.T) {
+	h := newHarnessWith(t, Options{UpdatePromoteDelay: 3 * time.Second})
+	m := h.createStartedMachine("demo")
+
+	code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}}, nil)
+	if code != http.StatusOK {
+		t.Fatalf("update: %d %s", code, body)
+	}
+	var resp flaps.Machine
+	h.mustJSON(body, &resp)
+	if resp.State != flaps.StateCreated || resp.InstanceID == m.InstanceID || resp.Config.Image != "nginx:2" {
+		t.Fatalf("update response: state %q instance %q image %q, want created, a new instance, nginx:2", resp.State, resp.InstanceID, resp.Config.Image)
+	}
+	got := h.getMachine("demo", m.ID)
+	if got.State != flaps.StateReplacing || got.InstanceID != m.InstanceID || got.Config.Image != "nginx" {
+		t.Fatalf("during the delay: state %q instance %q image %q, want replacing, the old instance, nginx", got.State, got.InstanceID, got.Config.Image)
+	}
+
+	// A wait for the version reads show, as a client that reads the machine
+	// after the update would send.
+	type result struct {
+		code int
+		body []byte
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, b := h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID+"/wait?state=started&version="+m.InstanceID+"&timeout=10", nil, nil)
+		done <- result{c, b}
+	}()
+	time.Sleep(100 * time.Millisecond) // the wait has read the machine by now
+	h.clk.Advance(2 * time.Second)
+	if got := h.getMachine("demo", m.ID); got.InstanceID != m.InstanceID {
+		t.Fatalf("instance before the delay ended = %q, want the old one", got.InstanceID)
+	}
+	select {
+	case res := <-done:
+		t.Fatalf("the wait ended before the promotion: %d %s", res.code, res.body)
+	default:
+	}
+
+	h.clk.Advance(time.Second)
+	select {
+	case res := <-done:
+		if res.code != http.StatusConflict {
+			t.Fatalf("wait on the old version = %d %s, want 409", res.code, res.body)
+		}
+	case <-time.After(3 * time.Second):
+		h.clk.Advance(time.Minute) // release the wait
+		t.Fatal("the wait on the old version did not end at the promotion")
+	}
+	h.clk.Advance(time.Hour)
+	got = h.getMachine("demo", m.ID)
+	if got.State != flaps.StateStarted || got.InstanceID != resp.InstanceID || got.Config.Image != "nginx:2" {
+		t.Fatalf("after the promotion: state %q instance %q image %q, want started, %q, nginx:2", got.State, got.InstanceID, got.Config.Image, resp.InstanceID)
+	}
+	if code, body := h.do(http.MethodGet, "/v1/apps/demo/machines/"+m.ID+"/wait?state=started&version="+resp.InstanceID+"&timeout=5", nil, nil); code != http.StatusOK {
+		t.Fatalf("wait on the new version = %d %s", code, body)
+	}
+}
+
+// TestUpdateDuringItsPromoteDelay: a second update while the first waits for
+// its promotion replaces it (see also TestSecondUpdateNamesTheFirst), and a
+// stopped machine still rests in stopped after the promotion.
+func TestUpdateDuringItsPromoteDelay(t *testing.T) {
+	h := newHarnessWith(t, Options{UpdatePromoteDelay: 3 * time.Second})
+	m := h.createStartedMachine("demo")
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	update := func(image, current string) flaps.Machine {
+		t.Helper()
+		code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID,
+			flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: image}, CurrentVersion: current}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("update to %s: %d %s", image, code, body)
+		}
+		var resp flaps.Machine
+		h.mustJSON(body, &resp)
+		return resp
+	}
+	first := update("nginx:2", m.InstanceID)
+	h.clk.Advance(time.Second)
+	second := update("nginx:3", first.InstanceID)
+	h.clk.Advance(2 * time.Second) // the first update's promotion: nothing happens
+	if got := h.getMachine("demo", m.ID); got.InstanceID != m.InstanceID || got.State != flaps.StateReplacing {
+		t.Fatalf("after the first delay: instance %q state %q, want the old instance, replacing", got.InstanceID, got.State)
+	}
+	h.clk.Advance(time.Hour)
+	got := h.getMachine("demo", m.ID)
+	if got.InstanceID != second.InstanceID || got.Config.Image != "nginx:3" || got.State != flaps.StateStopped {
+		t.Fatalf("after the promotion: instance %q image %q state %q, want %q, nginx:3, stopped", got.InstanceID, got.Config.Image, got.State, second.InstanceID)
+	}
+	if code, _ := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID,
+		flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:4"}, CurrentVersion: first.InstanceID}, nil); code != http.StatusConflict {
+		t.Fatalf("update on a superseded version = %d, want 409", code)
+	}
+}
+
+// TestPromoteDelayChecksMountsAtTheUpdate: an update that would mount a volume
+// another machine holds is refused when it arrives, not when it is promoted.
+func TestPromoteDelayChecksMountsAtTheUpdate(t *testing.T) {
+	h := newHarnessWith(t, Options{UpdatePromoteDelay: 3 * time.Second})
+	holder := h.createStartedMachine("demo")
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	mounting := &flaps.MachineConfig{Image: "nginx", Mounts: []flaps.MachineMount{{Volume: vol.ID, Path: "/data"}}}
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+holder.ID, flaps.CreateMachineRequest{Config: mounting}, nil); code != http.StatusOK {
+		t.Fatalf("update of the holder: %d %s", code, body)
+	}
+	other := h.machineIn("demo", flaps.CreateMachineRequest{})
+	h.clk.Advance(time.Hour)
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+other.ID, flaps.CreateMachineRequest{Config: mounting}, nil); code != http.StatusPreconditionFailed {
+		t.Fatalf("update onto the held volume = %d %s, want 412", code, body)
+	}
+	if got := h.getMachine("demo", other.ID); got.State != flaps.StateStarted || got.InstanceID != other.InstanceID {
+		t.Fatalf("refused update changed the machine: state %q instance %q", got.State, got.InstanceID)
+	}
+}
+
+// TestNegativeUpdatePromoteDelay: a delay cannot be negative.
+func TestNegativeUpdatePromoteDelay(t *testing.T) {
+	if _, err := Open(Options{UpdatePromoteDelay: -time.Second}); err == nil || !strings.Contains(err.Error(), "update promote delay") {
+		t.Fatalf("Open with a negative delay: %v, want an error", err)
 	}
 }
 
@@ -890,6 +1540,42 @@ func TestResponseShapesMatchFlaps(t *testing.T) {
 	_, body = h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID, nil, map[string]string{})
 	if strings.Contains(string(body), `"ok"`) {
 		t.Fatalf("delete body should be empty object, got: %s", body)
+	}
+}
+
+// TestDeprecatedRegionTakesNoNewResources: a deprecated region (ams) is marked
+// so in the region list, and a machine or a volume created there answers 400
+// with Fly's message; other regions, unknown ones included, are accepted.
+func TestDeprecatedRegionTakesNoNewResources(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	_, body := h.do(http.MethodGet, "/v1/platform/regions", nil, nil)
+	var rd flaps.RegionData
+	h.mustJSON(body, &rd)
+	for _, r := range rd.Regions {
+		if r.Deprecated != (r.Code == "ams") {
+			t.Fatalf("region %s deprecated = %v", r.Code, r.Deprecated)
+		}
+	}
+
+	const want = "Region ams is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as fra"
+	for _, c := range []struct {
+		path string
+		body any
+	}{
+		{"/v1/apps/demo/machines", flaps.CreateMachineRequest{Region: "ams", Config: &flaps.MachineConfig{Image: "nginx"}}},
+		{"/v1/apps/demo/volumes", flaps.CreateVolumeRequest{Name: "data", Region: "ams"}},
+	} {
+		code, body := h.do(http.MethodPost, c.path, c.body, nil)
+		if code != http.StatusBadRequest || decodeFlyGoError(t, body).Error != want {
+			t.Fatalf("POST %s in ams = %d %s, want 400 %q", c.path, code, body, want)
+		}
+	}
+	for _, region := range []string{"fra", "nowhere", ""} {
+		h.machineIn("demo", flaps.CreateMachineRequest{Region: region})
+		h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data", Region: region})
 	}
 }
 

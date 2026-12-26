@@ -1,7 +1,9 @@
 package server
 
 import (
+	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 
@@ -33,16 +35,34 @@ func TestUpdateSecretsInBulk(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("bulk update = %d %s", code, body)
 	}
-	if strings.Contains(string(body), "alpha") || strings.Contains(string(body), "beta") {
-		t.Fatalf("bulk update leaked a value: %s", body)
-	}
 	var upd flaps.UpdateAppSecretsResp
 	h.mustJSON(body, &upd)
 	if upd.Version != set.Version+1 {
 		t.Fatalf("bulk version = %d, want exactly one bump over %d", upd.Version, set.Version)
 	}
-	if len(upd.Secrets) != 2 || upd.Secrets[0].Name != "A" || upd.Secrets[1].Name != "B" || upd.Secrets[0].Digest == "" {
-		t.Fatalf("bulk secrets = %+v, want A and B with digests", upd.Secrets)
+	// As on Fly, the answer lists only the secrets the call named, by name:
+	// those it set with their values, in clear, and digests, those it unset
+	// by name alone; and the version twice, as version and Version.
+	value := func(sec flaps.AppSecret) string {
+		if sec.Value == nil {
+			return "<null>"
+		}
+		return *sec.Value
+	}
+	var got []string
+	for _, sec := range upd.Secrets {
+		got = append(got, fmt.Sprintf("%s=%s digest:%t times:%t", sec.Name, value(sec), sec.Digest != "", sec.CreatedAt != nil || sec.UpdatedAt != nil))
+	}
+	want := []string{"A=alpha digest:true times:false", "B=beta digest:true times:false", "MISSING=<null> digest:false times:false", "OLD=<null> digest:false times:false"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("bulk secrets = %v, want %v", got, want)
+	}
+	if upd.VersionAgain != upd.Version || !strings.Contains(string(body), fmt.Sprintf(`"Version":%d`, upd.Version)) {
+		t.Fatalf("bulk answer = %s, want Version equal to version", body)
+	}
+	// Reads never carry a value.
+	if _, body := h.do(http.MethodGet, "/v1/apps/demo/secrets", nil, nil); strings.Contains(string(body), "alpha") || strings.Contains(string(body), "beta") {
+		t.Fatalf("a read leaked a value: %s", body)
 	}
 	if code, _ := h.do(http.MethodGet, "/v1/apps/demo/secrets/OLD", nil, nil); code != http.StatusNotFound {
 		t.Fatalf("OLD after bulk delete = %d, want 404", code)
@@ -61,9 +81,14 @@ func TestUpdateSecretsInBulk(t *testing.T) {
 		t.Fatal("a rejected batch set C")
 	}
 	_, body = h.do(http.MethodPost, "/v1/apps/demo/secrets", flaps.UpdateAppSecretsRequest{Values: map[string]*string{"A": strPtr("alpha2")}}, nil)
+	upd = flaps.UpdateAppSecretsResp{}
 	h.mustJSON(body, &upd)
 	if upd.Version != set.Version+2 {
 		t.Fatalf("version after rejected batches = %d, want %d", upd.Version, set.Version+2)
+	}
+	// Only the secrets this call named: B, untouched, is not there.
+	if len(upd.Secrets) != 1 || upd.Secrets[0].Name != "A" || value(upd.Secrets[0]) != "alpha2" {
+		t.Fatalf("secrets after setting A alone = %+v, want A alone with its new value", upd.Secrets)
 	}
 
 	if code, _ := h.do(http.MethodPost, "/v1/apps/nope/secrets", flaps.UpdateAppSecretsRequest{Values: map[string]*string{"A": strPtr("a")}}, nil); code != http.StatusNotFound {

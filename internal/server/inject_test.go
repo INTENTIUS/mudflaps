@@ -2,12 +2,16 @@ package server
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
+	"github.com/intentius/mudflaps/internal/machine"
+	"github.com/intentius/mudflaps/internal/store"
 )
 
 // TestMachineHostStatus: a machine starts on an "ok" host; an injected
@@ -83,6 +87,62 @@ func TestVolumeHostStatus(t *testing.T) {
 	}
 	if code, _ := h.do(http.MethodPut, "/_mudflaps/apps/demo/volumes/vol_nope/host_status", map[string]any{"host_status": "ok"}, nil); code != http.StatusNotFound {
 		t.Fatalf("inject on a missing volume = %d, want 404", code)
+	}
+}
+
+// TestInjectedHostStatusWins: what a client injects wins over what the backend
+// observes, until the client withdraws it.
+func TestInjectedHostStatusWins(t *testing.T) {
+	clk := clock.NewFake(time.Time{})
+	opts := withDefaults(Options{Version: "test", Clock: clk})
+	st := store.New()
+	ts := httptest.NewServer(newServer(opts, st, machine.NewAdvancer(st, clk, opts.Delays, nil)).Handler())
+	t.Cleanup(ts.Close)
+	h := &harness{t: t, ts: ts, clk: clk}
+	machineHost := func(id string) flaps.HostStatus {
+		_, body := h.do(http.MethodGet, "/v1/apps/demo/machines/"+id, nil, nil)
+		var got flaps.Machine
+		h.mustJSON(body, &got)
+		return got.HostStatus
+	}
+	m := h.createStartedMachine("demo")
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	if _, err := st.SetMachineHostStatus("demo", m.ID, store.Observed, flaps.HostStatusUnreachable); err != nil {
+		t.Fatal(err)
+	}
+	st.SetAllHostsStatus(flaps.HostStatusUnknown)
+
+	for _, c := range []struct {
+		inject string
+		get    func() flaps.HostStatus
+		before flaps.HostStatus
+	}{
+		{"/_mudflaps/apps/demo/machines/" + m.ID + "/host_status", func() flaps.HostStatus { return machineHost(m.ID) }, flaps.HostStatusUnknown},
+		{"/_mudflaps/apps/demo/volumes/" + vol.ID + "/host_status", func() flaps.HostStatus { return h.getVolume("demo", vol.ID).HostStatus }, flaps.HostStatusUnknown},
+	} {
+		if got := c.get(); got != c.before {
+			t.Fatalf("%s observed = %q, want %q", c.inject, got, c.before)
+		}
+		if code, body := h.do(http.MethodPut, c.inject, map[string]any{"host_status": "ok"}, nil); code != http.StatusOK {
+			t.Fatalf("inject ok: %d %s", code, body)
+		}
+		if got := c.get(); got != flaps.HostStatusOK {
+			t.Fatalf("%s injected ok = %q, want ok", c.inject, got)
+		}
+		code, body := h.do(http.MethodDelete, c.inject, nil, nil)
+		if code != http.StatusOK || !strings.Contains(string(body), `"host_status":"`+string(c.before)+`"`) {
+			t.Fatalf("withdraw = %d %s, want 200 with host_status %s", code, body, c.before)
+		}
+		if got := c.get(); got != c.before {
+			t.Fatalf("%s withdrawn = %q, want %q", c.inject, got, c.before)
+		}
+	}
+	st.SetAllHostsStatus(flaps.HostStatusOK)
+	if got := machineHost(m.ID); got != flaps.HostStatusUnreachable {
+		t.Fatalf("machine once every host is back = %q, want its own unreachable", got)
+	}
+	if code, _ := h.do(http.MethodDelete, "/_mudflaps/apps/demo/machines/nope/host_status", nil, nil); code != http.StatusNotFound {
+		t.Fatalf("withdraw on a missing machine = %d, want 404", code)
 	}
 }
 

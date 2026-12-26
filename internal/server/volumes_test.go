@@ -169,25 +169,42 @@ func TestExtendVolume(t *testing.T) {
 		t.Fatalf("extend a missing volume = %d, want 404", code)
 	}
 
-	// An attached volume reports needs_restart.
-	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{
+	// As on Fly, an attached volume needs a restart unless its machine is
+	// started: false while it runs, true once it is stopped (or before it has
+	// booted).
+	m := h.machineIn("demo", flaps.CreateMachineRequest{Config: &flaps.MachineConfig{
 		Image: "nginx", Mounts: []flaps.MachineMount{{Volume: vol.ID, Path: "/data"}},
-	}}, nil); code != http.StatusOK {
-		t.Fatalf("create machine: %d %s", code, body)
+	}})
+	extend := func(size int, wantRestart bool, when string) {
+		t.Helper()
+		code, body := h.do(http.MethodPut, path, flaps.ExtendVolumeRequest{SizeGb: size}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("extend %s = %d %s", when, code, body)
+		}
+		var res flaps.ExtendVolumeResponse
+		h.mustJSON(body, &res)
+		if res.Volume.SizeGb != size || res.NeedsRestart != wantRestart {
+			t.Fatalf("extend %s = %+v, want %d GB with needs_restart %v", when, res, size, wantRestart)
+		}
 	}
-	_, body = h.do(http.MethodPut, path, flaps.ExtendVolumeRequest{SizeGb: 20}, nil)
-	h.mustJSON(body, &res)
-	if res.Volume.SizeGb != 20 || !res.NeedsRestart {
-		t.Fatalf("extend attached volume = %+v, want 20 GB with needs_restart", res)
-	}
+	extend(20, true, "while the machine is creating")
+	h.settle("demo", m.ID, "", flaps.StateStarted)
+	extend(30, false, "while the machine is started")
+	h.settle("demo", m.ID, "stop", flaps.StateStopped)
+	extend(40, true, "while the machine is stopped")
 }
 
-func (h *harness) snapshot(app, volID string) {
+// snapshot takes a snapshot of a volume and returns the backup record the
+// answer carries.
+func (h *harness) snapshot(app, volID string) flaps.VolumeBackup {
 	h.t.Helper()
 	code, body := h.do(http.MethodPost, "/v1/apps/"+app+"/volumes/"+volID+"/snapshots", nil, nil)
-	if code != http.StatusOK || len(body) != 0 {
-		h.t.Fatalf("create snapshot = %d %q, want 200 with no body", code, body)
+	if code != http.StatusOK {
+		h.t.Fatalf("create snapshot = %d %s, want 200", code, body)
 	}
+	var res flaps.CreateVolumeSnapshotResponse
+	h.mustJSON(body, &res)
+	return res.Msg.Backup
 }
 
 func (h *harness) snapshots(app, volID string) []flaps.VolumeSnapshot {
@@ -214,7 +231,14 @@ func TestVolumeSnapshots(t *testing.T) {
 	if got := h.snapshots("demo", short.ID); len(got) != 0 {
 		t.Fatalf("new volume has snapshots: %+v", got)
 	}
-	h.snapshot("demo", short.ID)
+	// As on Fly, the answer is the backup record of the snapshot just
+	// started; its graph_id is the snapshot's ID.
+	backup := h.snapshot("demo", short.ID)
+	if listed := h.snapshots("demo", short.ID); len(listed) != 1 || backup.GraphID != listed[0].ID ||
+		backup.State != "prepare" || backup.Type != "BACKUP_TYPE_ON_DEMAND" || backup.ID == "" || backup.AppID == "" ||
+		backup.VolumeID == "" || backup.CreatedAt != listed[0].CreatedAt || backup.FinishedAt != nil || backup.SizeBytes != "0" {
+		t.Fatalf("snapshot answer = %+v, want the backup record of %+v", backup, listed)
+	}
 	h.clk.Advance(time.Hour)
 	h.snapshot("demo", short.ID)
 	h.snapshot("demo", long.ID)
@@ -256,6 +280,69 @@ func TestVolumeSnapshots(t *testing.T) {
 	if code, _ := h.do(http.MethodPost, "/v1/apps/demo/volumes/vol_nope/snapshots", nil, nil); code != http.StatusNotFound {
 		t.Fatalf("snapshot a missing volume = %d, want 404", code)
 	}
+}
+
+// TestSnapshotOfAnUninitializedVolume: a volume attached to a machine that has
+// never started on it (created with skip_launch) has no filesystem, and its
+// snapshot answers 400 as on Fly. Once the machine has started the snapshot is
+// taken, and the volume stays initialized after the machine is gone. A volume
+// restored from a snapshot is initialized from the start.
+func TestSnapshotOfAnUninitializedVolume(t *testing.T) {
+	h := newHarness(t)
+	if code, body := h.do(http.MethodPost, "/v1/apps", flaps.CreateAppRequest{Name: "demo", OrgSlug: "personal"}, nil); code != http.StatusCreated {
+		t.Fatalf("create app: %d %s", code, body)
+	}
+	launch := func(volID string) flaps.Machine {
+		t.Helper()
+		code, body := h.do(http.MethodPost, "/v1/apps/demo/machines", flaps.CreateMachineRequest{SkipLaunch: true, Config: &flaps.MachineConfig{
+			Image: "nginx", Mounts: []flaps.MachineMount{{Volume: volID, Path: "/data"}},
+		}}, nil)
+		if code != http.StatusOK {
+			t.Fatalf("create machine: %d %s", code, body)
+		}
+		var m flaps.Machine
+		h.mustJSON(body, &m)
+		return m
+	}
+	refused := func(volID string) {
+		t.Helper()
+		code, body := h.do(http.MethodPost, "/v1/apps/demo/volumes/"+volID+"/snapshots", nil, nil)
+		if code != http.StatusBadRequest || !strings.Contains(string(body), "invalid_argument: unable to perform backup against uninitialized volume") {
+			t.Fatalf("snapshot of an uninitialized volume = %d %s, want 400 invalid_argument", code, body)
+		}
+	}
+
+	vol := h.createVolume("demo", flaps.CreateVolumeRequest{Name: "data"})
+	m := launch(vol.ID)
+	refused(vol.ID)
+	h.clk.Advance(time.Hour)
+	refused(vol.ID) // time alone does not initialize it
+	if got := h.snapshots("demo", vol.ID); len(got) != 0 {
+		t.Fatalf("a refused snapshot was recorded: %+v", got)
+	}
+
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/start", nil, nil); code != http.StatusOK {
+		t.Fatalf("start: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	h.snapshot("demo", vol.ID)
+
+	// Initialized for good: a new machine that never starts mounts it.
+	if code, body := h.do(http.MethodPost, "/v1/apps/demo/machines/"+m.ID+"/stop", nil, nil); code != http.StatusOK {
+		t.Fatalf("stop: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	if code, body := h.do(http.MethodDelete, "/v1/apps/demo/machines/"+m.ID, nil, nil); code != http.StatusOK {
+		t.Fatalf("destroy: %d %s", code, body)
+	}
+	h.clk.Advance(time.Hour)
+	launch(vol.ID)
+	h.snapshot("demo", vol.ID)
+
+	// A restored volume has the snapshot's filesystem.
+	restored := h.createVolume("demo", map[string]any{"name": "restored", "snapshot_id": h.snapshots("demo", vol.ID)[0].ID})
+	launch(restored.ID)
+	h.snapshot("demo", restored.ID)
 }
 
 // TestMountingAHeldVolumeIsRefused: a machine cannot be created or updated to

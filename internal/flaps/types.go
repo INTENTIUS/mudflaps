@@ -15,6 +15,7 @@ package flaps
 import (
 	"encoding/json"
 	"strings"
+	"time"
 )
 
 // MachineState is the lifecycle state of a machine. Fly models three groups of
@@ -115,6 +116,35 @@ type Machine struct {
 	// Checks reports the health checks the config defines; MarshalJSON
 	// derives them from the config and state (see checks.go).
 	Checks []CheckStatus `json:"checks,omitempty"`
+	// Events is the machine's recent history, newest first (see AddEvent).
+	Events []MachineEvent `json:"events,omitempty"`
+
+	// MinSecretsVersion and SkipSecrets come from the create or update request
+	// and say which app secrets the machine's version runs with (see the
+	// store's SecretValues). Internal: not part of the wire contract.
+	MinSecretsVersion *uint64 `json:"-"`
+	SkipSecrets       bool    `json:"-"`
+
+	// Pending is an update accepted but not promoted yet: until then the
+	// machine keeps its version and config (see the server's
+	// UpdatePromoteDelay). Internal.
+	Pending *PendingUpdate `json:"-"`
+
+	// SettleDelay is how long after its creation a machine created with
+	// skip_launch moves from created to stopped, before which it cannot be
+	// started, or nil if it stays created (see the server's
+	// CreatedSettleDelay). Internal.
+	SettleDelay *time.Duration `json:"-"`
+}
+
+// PendingUpdate is an update waiting to be promoted: the version it makes, the
+// request it applies, and the machine's state when it arrived.
+type PendingUpdate struct {
+	InstanceID string
+	Request    CreateMachineRequest
+	From       MachineState
+	// Launch are the events the version starts with, oldest first.
+	Launch []MachineEvent
 }
 
 // HostStatus is the health of the host behind a machine or volume.
@@ -133,16 +163,28 @@ func (h HostStatus) Valid() bool {
 }
 
 // MarshalJSON encodes a machine as flaps does: version mirrors instance_id,
-// checks come from the config, and while its host status is set and not "ok"
-// the config is answered as incomplete_config and config is left out.
+// checks come from the config, only the newest MaxInlineEvents events of its
+// version are carried, and while its host status is set and not "ok" the config
+// is answered as incomplete_config and config is left out.
 func (m Machine) MarshalJSON() ([]byte, error) {
 	type machine Machine
 	m.Version = m.InstanceID
 	m.Checks = checkStatuses(m.Config, m.State, m.UpdatedAt)
+	events := m.VersionEvents()
+	m.Events = events[:min(len(events), MaxInlineEvents)]
 	if m.HostStatus != "" && m.HostStatus != HostStatusOK && m.Config != nil {
 		m.IncompleteConfig, m.Config = m.Config, nil
 	}
 	return json.Marshal(machine(m))
+}
+
+// SetState writes a state onto the machine, keeping its current version's entry
+// in step.
+func (m *Machine) SetState(state MachineState) {
+	m.State = state
+	if n := len(m.Versions); n > 0 {
+		m.Versions[n-1].State = state
+	}
 }
 
 // MachineVersion is one entry in a machine's instance-ID history.
@@ -251,6 +293,10 @@ type CreateMachineRequest struct {
 	// CurrentVersion, on update, rejects the update with 409 unless it is
 	// still the machine's version.
 	CurrentVersion string `json:"current_version,omitempty"`
+	// MinSecretsVersion is the lowest app secrets version the machine may run
+	// with; SkipSecrets runs it without the app's secrets.
+	MinSecretsVersion *uint64 `json:"min_secrets_version,omitempty"`
+	SkipSecrets       bool    `json:"skip_secrets,omitempty"`
 }
 
 // App is a Fly application as exposed by flaps (the spec's App schema; fly-go's
@@ -326,9 +372,14 @@ type AcquireLeaseRequest struct {
 	Description string `json:"description,omitempty"`
 }
 
-// WaitResponse is returned by a successful GET .../wait.
+// WaitResponse is returned by a successful GET .../wait: the state the wait
+// ended in, and the machine's newest event and version then. A machine that is
+// gone has neither.
 type WaitResponse struct {
-	OK bool `json:"ok"`
+	OK      bool         `json:"ok"`
+	State   MachineState `json:"state,omitempty"`
+	EventID string       `json:"event_id,omitempty"`
+	Version string       `json:"version,omitempty"`
 }
 
 // MachineStartResponse is returned by POST .../start, matching fly-go.
@@ -369,8 +420,11 @@ type CreateCertificateRequest struct {
 
 // CertificateSummary is one entry in the certificates list.
 type CertificateSummary struct {
-	Hostname string `json:"hostname"`
-	Status   string `json:"status"`
+	Hostname          string `json:"hostname"`
+	Status            string `json:"status"`
+	Configured        bool   `json:"configured"`
+	AcmeRequested     bool   `json:"acme_requested"`
+	HasFlyCertificate bool   `json:"has_fly_certificate"`
 }
 
 // ListCertificatesResponse is the GET .../certificates response.
@@ -382,17 +436,53 @@ type ListCertificatesResponse struct {
 	TotalCount int `json:"total_count"`
 }
 
+// Certificate statuses, at the top of a certificate and on each of its
+// entries: an ACME certificate waits for its DNS to validate, then is active.
+const (
+	CertificatePendingValidation = "pending_validation"
+	CertificateActive            = "active"
+)
+
 // CertificateDetailResponse is the GET/POST .../certificates[/{hostname}]
-// response. mudflaps models the shape, not real ACME issuance.
+// response. mudflaps models the shape, not real ACME issuance: when it issues
+// certificates, it does so after a delay, without validating DNS.
 type CertificateDetailResponse struct {
 	Hostname      string `json:"hostname"`
 	Configured    bool   `json:"configured"`
 	AcmeRequested bool   `json:"acme_requested"`
 	Status        string `json:"status"`
+	// Certificates are the certificates the hostname has: none while its
+	// ACME certificate is pending.
+	Certificates []CertificateDetail `json:"certificates"`
+
+	// RequestedAt is when the ACME certificate was requested; its issuance is
+	// measured from it. Internal: not part of the wire contract.
+	RequestedAt time.Time `json:"-"`
+	// IssueDelay is how long after RequestedAt it is issued, or nil if it
+	// never is. Internal too.
+	IssueDelay *time.Duration `json:"-"`
 }
 
-// AppSecret is a secret's metadata. mudflaps is apply-only: it stores a digest,
-// never the value, so `value` is always null on read.
+// CertificateDetail is one certificate of a hostname: Fly's own (source
+// "fly", from ACME) or one uploaded ("custom").
+type CertificateDetail struct {
+	Source    string           `json:"source"`
+	Status    string           `json:"status"`
+	CreatedAt string           `json:"created_at,omitempty"`
+	ExpiresAt string           `json:"expires_at,omitempty"`
+	Issuer    string           `json:"issuer,omitempty"`
+	Issued    []IssuedCertInfo `json:"issued"`
+}
+
+// IssuedCertInfo is one key type a certificate was issued with.
+type IssuedCertInfo struct {
+	Type                 string `json:"type"`
+	ExpiresAt            string `json:"expires_at"`
+	CertificateAuthority string `json:"certificate_authority,omitempty"`
+}
+
+// AppSecret is a secret's metadata. Reads never carry the value (`value` is
+// null); the answer of a bulk POST .../secrets carries the values it set.
 type AppSecret struct {
 	Name      string  `json:"name"`
 	Value     *string `json:"value,omitempty"`
@@ -423,11 +513,13 @@ type UpdateAppSecretsRequest struct {
 	Values map[string]*string `json:"values"`
 }
 
-// UpdateAppSecretsResp is the POST .../secrets response: the app's secrets
-// after the change (metadata only) and the single new secrets version.
+// UpdateAppSecretsResp is the POST .../secrets response: the secrets the call
+// named (those it set with their values, as on Fly) and the single new
+// secrets version, which Fly sends twice, as version and Version.
 type UpdateAppSecretsResp struct {
-	Secrets []AppSecret `json:"secrets"`
-	Version uint64      `json:"version"`
+	Secrets      []AppSecret `json:"secrets"`
+	Version      uint64      `json:"version"`
+	VersionAgain uint64      `json:"Version"`
 }
 
 // DeleteAppSecretResp is the DELETE .../secrets/{name} response.
@@ -452,6 +544,12 @@ type Volume struct {
 	CreatedAt          string  `json:"created_at"`
 	// HostStatus is the health of the host holding the volume.
 	HostStatus HostStatus `json:"host_status,omitempty"`
+
+	// Initialized says the volume has a filesystem: a machine has started
+	// with it attached, or it was restored from a snapshot. Fly refuses to
+	// snapshot a volume attached to a machine that never started on it.
+	// Internal: not part of the wire contract.
+	Initialized bool `json:"-"`
 }
 
 // Volume defaults Fly applies when a create request leaves them out.
@@ -490,6 +588,44 @@ type VolumeSnapshot struct {
 	CreatedAt     string `json:"created_at"`
 	Status        string `json:"status"`
 	RetentionDays *int   `json:"retention_days"`
+	// State is always null in Fly's list; the phase is in Status.
+	State *string `json:"state"`
+
+	// Delay is how long the list shows the snapshot being taken (see the
+	// server's snapshotPhases). Internal.
+	Delay time.Duration `json:"-"`
+}
+
+// CreateVolumeSnapshotResponse is what Fly answers to POST
+// .../volumes/{vol}/snapshots, a body the spec does not document and fly-go
+// ignores: the backup record of the snapshot it starts. graph_id is the
+// snapshot's ID, the one GET .../snapshots lists.
+type CreateVolumeSnapshotResponse struct {
+	Msg VolumeBackupMsg `json:"Msg"`
+}
+
+// VolumeBackupMsg wraps the backup record of CreateVolumeSnapshotResponse.
+type VolumeBackupMsg struct {
+	Backup VolumeBackup `json:"backup"`
+}
+
+// VolumeBackup is the backup record of a snapshot being taken. Its numbers are
+// strings, as Fly sends them.
+type VolumeBackup struct {
+	ID              string  `json:"id"`
+	AppID           string  `json:"app_id"`
+	VolumeID        string  `json:"volume_id"`
+	State           string  `json:"state"`
+	Type            string  `json:"type"`
+	Message         string  `json:"message"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
+	FinishedAt      *string `json:"finished_at"`
+	GraphID         string  `json:"graph_id"`
+	SizeBytes       string  `json:"size_bytes"`
+	RetentionDays   string  `json:"retention_days"`
+	Digest          string  `json:"digest"`
+	VolumeSizeBytes string  `json:"volume_size_bytes"`
 }
 
 // ExtendVolumeRequest is the body of PUT .../volumes/{vol}/extend.
@@ -561,6 +697,8 @@ type Region struct {
 	Latitude         float32 `json:"latitude,omitempty"`
 	Longitude        float32 `json:"longitude,omitempty"`
 	GatewayAvailable bool    `json:"gateway_available,omitempty"`
+	// Deprecated regions take no new machines or volumes.
+	Deprecated bool `json:"deprecated"`
 }
 
 // RegionData is the GET /v1/platform/regions response.
@@ -569,18 +707,25 @@ type RegionData struct {
 	Nearest string   `json:"Nearest,omitempty"`
 }
 
-// StopMachineInput is the optional body of POST .../stop. mudflaps accepts the
-// signal/timeout to honor the request shape; it does not model real signals.
-// Timeout is a duration string ("0s", "10s") to match fly-go, whose Timeout is
-// a Duration that marshals as a string and is sent on every Stop call.
+// StopMachineInput is the optional body of POST .../stop. Timeout is a duration
+// string ("0s", "10s") to match fly-go, whose Timeout is a Duration that
+// marshals as a string and is sent on every Stop call, zero when it is not set.
 type StopMachineInput struct {
 	Signal  string `json:"signal,omitempty"`
 	Timeout string `json:"timeout,omitempty"`
 }
 
+// StopOptions is how a stop or a restart ends a machine's process: with Signal,
+// killing it if it is still there after Timeout. An empty member leaves it to
+// config.stop_config.
+type StopOptions struct {
+	Signal  string
+	Timeout time.Duration
+}
+
 // SignalRequest is the body of POST .../signal. The signal names mirror the
-// Machines API enum (SIGTERM, SIGKILL, …). mudflaps validates the name but does
-// not model real signal delivery — like stop, it honors the request shape.
+// Machines API enum (SIGTERM, SIGKILL, …). mudflaps validates the name; a
+// backend that runs the machine delivers the signal.
 type SignalRequest struct {
 	Signal string `json:"signal"`
 }
@@ -656,4 +801,12 @@ const NameTakenMessage = "Name has already been taken"
 type ErrorResponse struct {
 	Error  string      `json:"error"`
 	Status ErrorStatus `json:"status,omitempty"`
+}
+
+// CreateOIDCTokenRequest is the optional body of POST /v1/tokens/oidc.
+type CreateOIDCTokenRequest struct {
+	// Audience is the token's aud claim; https://fly.io/<org-slug> when empty.
+	Audience string `json:"aud"`
+	// AWSPrincipalTags adds the claims AWS reads as principal tags.
+	AWSPrincipalTags bool `json:"aws_principal_tags"`
 }

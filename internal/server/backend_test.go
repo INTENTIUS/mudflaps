@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -58,14 +59,22 @@ func (b *recordingBackend) Start(app, id string) {
 	b.Backend.Start(app, id)
 }
 
-func (b *recordingBackend) Stop(app, id string) {
-	_ = b.record("Stop %s/%s", app, id)
-	b.Backend.Stop(app, id)
+func (b *recordingBackend) Stop(app, id string, how flaps.StopOptions) {
+	_ = b.record("Stop %s/%s%s", app, id, told(how))
+	b.Backend.Stop(app, id, how)
 }
 
-func (b *recordingBackend) Restart(app, id string) {
-	_ = b.record("Restart %s/%s", app, id)
-	b.Backend.Restart(app, id)
+func (b *recordingBackend) Restart(app, id string, how flaps.StopOptions) {
+	_ = b.record("Restart %s/%s%s", app, id, told(how))
+	b.Backend.Restart(app, id, how)
+}
+
+// told is what a stop or a restart is told, if anything.
+func told(how flaps.StopOptions) string {
+	if how == (flaps.StopOptions{}) {
+		return ""
+	}
+	return fmt.Sprintf(" %s/%s", how.Signal, how.Timeout)
 }
 
 func (b *recordingBackend) Suspend(app, id string) {
@@ -73,9 +82,9 @@ func (b *recordingBackend) Suspend(app, id string) {
 	b.Backend.Suspend(app, id)
 }
 
-func (b *recordingBackend) Update(app, id string) {
-	_ = b.record("Update %s/%s", app, id)
-	b.Backend.Update(app, id)
+func (b *recordingBackend) Update(app, id string, launch bool) {
+	_ = b.record("Update %s/%s launch=%t", app, id, launch)
+	b.Backend.Update(app, id, launch)
 }
 
 func (b *recordingBackend) Destroy(app, id string) {
@@ -136,48 +145,47 @@ func (b *recordingBackend) DestroyApp(ctx context.Context, app string) error {
 // recordingBackend.
 func newRecordingHarness(t *testing.T) (*harness, *recordingBackend) {
 	t.Helper()
+	return newRecordingHarnessOn(t, store.New())
+}
+
+// newRecordingHarnessOn is newRecordingHarness on a store of the test's own.
+func newRecordingHarnessOn(t *testing.T, st *store.Store) (*harness, *recordingBackend) {
+	t.Helper()
 	clk := clock.NewFake(time.Time{})
 	opts := withDefaults(Options{Version: "test", Clock: clk})
-	st := store.New()
 	rec := &recordingBackend{Backend: machine.NewAdvancer(st, clk, opts.Delays, nil)}
 	ts := httptest.NewServer(newServer(opts, st, rec).Handler())
 	t.Cleanup(ts.Close)
 	return &harness{t: t, ts: ts, clk: clk}, rec
 }
 
-func TestOpenSelectsBackend(t *testing.T) {
-	for _, name := range []string{"", backend.Memory} {
-		s, err := Open(Options{Backend: name})
-		if err != nil {
-			t.Fatalf("Open(Backend: %q): %v", name, err)
-		}
-		if s.backendName != backend.Memory {
-			t.Fatalf("Open(Backend: %q) backend = %q, want memory", name, s.backendName)
-		}
+// TestOpenBackend: Open runs on the memory backend unless given another, and
+// fails, naming it, when that does not open or an option is invalid.
+func TestOpenBackend(t *testing.T) {
+	s, err := Open(Options{})
+	if err != nil || s.backendName != backend.Memory {
+		t.Fatalf("Open = %+v, %v; want the memory backend", s, err)
 	}
 
-	_, err := Open(Options{Backend: "nope"})
-	if err == nil || !strings.Contains(err.Error(), `"nope"`) || !strings.Contains(err.Error(), backend.Memory) {
-		t.Fatalf("Open(Backend: nope) err = %v, want an unknown-backend error listing memory", err)
+	opened := 0
+	opts := Options{BackendName: "broken", Backend: func(*store.Store, clock.Clock, *slog.Logger) (backend.Backend, error) {
+		opened++
+		return nil, errors.New("boom")
+	}}
+	if _, err := Open(opts); err == nil || err.Error() != "broken backend: boom" {
+		t.Fatalf("Open with a backend that does not open = %v", err)
+	}
+	opts.VolumeDestroyDelay = -1
+	if _, err := Open(opts); err == nil || opened != 1 {
+		t.Fatalf("Open with an invalid option = %v, backend opened %d times; want it not to be", err, opened)
 	}
 
 	defer func() {
 		if recover() == nil {
-			t.Fatal("New(Backend: nope) did not panic")
+			t.Fatal("New with a backend that does not open did not panic")
 		}
 	}()
-	New(Options{Backend: "nope"})
-}
-
-func TestBackendNames(t *testing.T) {
-	names := BackendNames()
-	if len(names) == 0 || names[0] != backend.Memory {
-		t.Fatalf("BackendNames() = %v, want memory first", names)
-	}
-	names[0] = "mutated"
-	if BackendNames()[0] != backend.Memory {
-		t.Fatal("BackendNames returned the package slice, not a copy")
-	}
+	New(opts)
 }
 
 func TestHealthReportsBackend(t *testing.T) {
@@ -221,6 +229,7 @@ func TestServerDrivesBackend(t *testing.T) {
 	lifecycle(http.MethodPost, base+"/start", nil)
 	lifecycle(http.MethodPost, base+"/restart", nil)
 	lifecycle(http.MethodPost, base+"/suspend", nil)
+	lifecycle(http.MethodPost, base+"/start", nil) // an update boots only a running machine
 	lifecycle(http.MethodPost, base, flaps.CreateMachineRequest{Config: &flaps.MachineConfig{Image: "nginx:2"}})
 	mustStatus(http.StatusOK, http.MethodPost, base+"/signal", flaps.SignalRequest{Signal: "SIGTERM"}, nil)
 	mustStatus(http.StatusOK, http.MethodPost, base+"/exec", flaps.MachineExecRequest{Command: []string{"echo", "hi"}}, nil)
@@ -254,9 +263,10 @@ func TestServerDrivesBackend(t *testing.T) {
 		"Create " + key,
 		"Stop " + key,
 		"Start " + key,
-		"Restart " + key,
+		"Restart " + key + " SIGINT/0s",
 		"Suspend " + key,
-		"Update " + key,
+		"Start " + key,
+		"Update " + key + " launch=true",
 		"Signal " + key + " SIGTERM",
 		"Exec " + key + " echo hi",
 		"Ps " + key,
@@ -301,6 +311,14 @@ func TestBackendFailuresAnswer500(t *testing.T) {
 		if code != http.StatusInternalServerError || !strings.Contains(string(out), "backend: boom") {
 			t.Fatalf("%s %s with a failing backend = %d %s, want 500 naming the backend", c.method, c.path, code, out)
 		}
+	}
+	rec.setFail(nil)
+
+	// An exec whose executable does not exist is Fly's 412, not a 500.
+	rec.setFail(backend.ErrExecNotFound)
+	code, out = h.do(http.MethodPost, base+"/exec", flaps.MachineExecRequest{Command: []string{"/nonexistent"}}, nil)
+	if code != http.StatusPreconditionFailed || !strings.Contains(string(out), "failed_precondition: exec request failed: No such file or directory (os error 2)") {
+		t.Fatalf("exec of a missing executable = %d %s, want 412", code, out)
 	}
 	rec.setFail(nil)
 

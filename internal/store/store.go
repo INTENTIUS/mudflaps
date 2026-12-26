@@ -4,15 +4,20 @@
 package store
 
 import (
+	"crypto/sha256"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net/netip"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/intentius/mudflaps/internal/clock"
 	"github.com/intentius/mudflaps/internal/flaps"
 	"github.com/intentius/mudflaps/internal/id"
 )
@@ -22,6 +27,7 @@ var (
 	ErrAppNotFound      = errors.New("app not found")
 	ErrAppExists        = errors.New("app already exists")
 	ErrMachineNotFound  = errors.New("machine not found")
+	ErrMachineMoved     = errors.New("the machine has changed state meanwhile")
 	ErrVolumeNotFound   = errors.New("volume not found")
 	ErrSecretNotFound   = errors.New("secret not found")
 	ErrIPNotFound       = errors.New("ip assignment not found")
@@ -38,6 +44,7 @@ type VolumeHeldError struct {
 	MachineID string
 }
 
+// Error names the volume and the machine holding it.
 func (e *VolumeHeldError) Error() string {
 	return "volume " + e.VolumeID + " is attached to machine " + e.MachineID
 }
@@ -55,18 +62,38 @@ type Store struct {
 	networks  map[string]int
 	// lastMachineIP numbers machines' private IPs, unique across networks.
 	lastMachineIP uint32
+	// allHosts is the backend's view of every host at once (see
+	// SetAllHostsStatus); "" until it says something.
+	allHosts flaps.HostStatus
+	// secretsWrites counts the changes to any app's secrets, and secretsDrift
+	// is how the secrets version moves besides them (see secretsVersion).
+	secretsWrites uint64
+	secretsDrift  secretsDrift
+	// appDelays holds, by app name, the delays set for one app (see
+	// SetAppDelays).
+	appDelays map[string]Delays
 }
 
 type appEntry struct {
-	app        flaps.App
-	machines   map[string]*flaps.Machine
-	volumes    map[string]*flaps.Volume
-	secrets    map[string]*flaps.AppSecret
-	secretsVer uint64
-	ips        map[string]*flaps.IPAssignment
-	certs      map[string]*flaps.CertificateDetailResponse
+	app      flaps.App
+	machines map[string]*flaps.Machine
+	volumes  map[string]*flaps.Volume
+	secrets  map[string]*flaps.AppSecret
+	// secretValues holds the secrets' values for backends that run real
+	// workloads. Memory only: the API never returns them.
+	secretValues map[string]string
+	// versionSecrets holds, by machine ID, the values each machine's current
+	// version runs with (see takeSecrets).
+	versionSecrets map[string]map[string]string
+	ips            map[string]*flaps.IPAssignment
+	certs          map[string]*flaps.CertificateDetailResponse
 	// snapshots outlive their volume until they expire.
 	snapshots map[string]*storedSnapshot
+	// destroyed are deleted volumes still shown (see KeepDestroyedVolume).
+	destroyed map[string]*DestroyedVolume
+	// hosts is what each source said about the hosts of the app's machines
+	// and volumes, by machineHostKey/volumeHostKey (see host.go).
+	hosts map[string]hostStatus
 }
 
 // storedSnapshot is a snapshot with the volume it was taken from and the
@@ -119,6 +146,7 @@ func (s *Store) CreateAppIdempotent(app flaps.App, key string) (_ flaps.App, cre
 		ips:       make(map[string]*flaps.IPAssignment),
 		certs:     make(map[string]*flaps.CertificateDetailResponse),
 		snapshots: make(map[string]*storedSnapshot),
+		hosts:     make(map[string]hostStatus),
 	}
 	s.apps[app.Name] = e
 	if key != "" {
@@ -239,6 +267,7 @@ func (s *Store) DeleteApp(name string) error {
 		return ErrAppNotFound
 	}
 	delete(s.apps, name)
+	delete(s.appDelays, name)
 	for key, keyed := range s.idempotency {
 		if keyed == e {
 			delete(s.idempotency, key)
@@ -262,9 +291,12 @@ func (s *Store) CreateMachine(app string, m flaps.Machine) (flaps.Machine, error
 	if m.PrivateIP == "" {
 		m.PrivateIP = s.privateIP(e.app.NetworkCIDR)
 	}
+	m.HostStatus = s.effectiveHost(e.hosts[machineHostKey(m.ID)])
 	stored := cloneMachine(&m)
 	e.machines[m.ID] = stored
+	e.takeSecrets(stored)
 	e.syncAttachments(stored)
+	e.markInitialized(stored)
 	return *cloneMachine(stored), nil
 }
 
@@ -307,6 +339,8 @@ func (s *Store) DeleteMachine(app, id string) error {
 		return ErrMachineNotFound
 	}
 	delete(e.machines, id)
+	delete(e.hosts, machineHostKey(id))
+	delete(e.versionSecrets, id)
 	e.detachAll(id)
 	return nil
 }
@@ -316,7 +350,8 @@ func (s *Store) DeleteMachine(app, id string) error {
 // place; if fn returns an error the mutation is still visible only if fn made
 // it before returning, so fn should treat its error as all-or-nothing. If fn
 // makes the machine mount a volume another machine holds, the whole mutation
-// is undone and a *VolumeHeldError returned.
+// is undone and a *VolumeHeldError returned. host_status belongs to the store
+// (see SetMachineHostStatus): what fn writes there is dropped.
 func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (flaps.Machine, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -333,8 +368,53 @@ func (s *Store) UpdateMachine(app, id string, fn func(m *flaps.Machine) error) (
 		*m = *before
 		return flaps.Machine{}, err
 	}
+	// A pending update's config is checked when the update arrives, so that
+	// it is refused then rather than when it is promoted.
+	if p := m.Pending; p != nil && p.Request.Config != nil && (before.Pending == nil || before.Pending.InstanceID != p.InstanceID) {
+		if err := e.checkMounts(&flaps.Machine{ID: m.ID, Config: p.Request.Config}, mountedVolumes(before)); err != nil {
+			*m = *before
+			return flaps.Machine{}, err
+		}
+	}
+	if m.InstanceID != before.InstanceID {
+		e.takeSecrets(m)
+	}
 	e.syncAttachments(m)
+	e.markInitialized(m)
+	m.HostStatus = before.HostStatus
 	return *cloneMachine(m), nil
+}
+
+// SetMachineState is how a backend settles a machine: it moves the machine to
+// state, keeps its current version's state in step, and records ev (whose
+// Status it sets to state) as the newest event. It returns ErrMachineNotFound
+// or ErrAppNotFound when the machine is gone — for a backend, a cancellation.
+func (s *Store) SetMachineState(app, id string, state flaps.MachineState, ev flaps.MachineEvent) error {
+	_, err := s.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		settleIn(m, state, ev)
+		return nil
+	})
+	return err
+}
+
+// MoveMachineState is SetMachineState for a machine still in state from; it
+// returns ErrMachineMoved, changing nothing, when the machine has left it — for
+// a change nobody asked for, which must not undo one somebody did.
+func (s *Store) MoveMachineState(app, id string, from, to flaps.MachineState, ev flaps.MachineEvent) error {
+	_, err := s.UpdateMachine(app, id, func(m *flaps.Machine) error {
+		if m.State != from {
+			return ErrMachineMoved
+		}
+		settleIn(m, to, ev)
+		return nil
+	})
+	return err
+}
+
+func settleIn(m *flaps.Machine, state flaps.MachineState, ev flaps.MachineEvent) {
+	m.SetState(state)
+	ev.Status = string(state)
+	m.AddEvent(ev)
 }
 
 // checkMounts returns a *VolumeHeldError if m mounts a volume of the app that
@@ -384,6 +464,20 @@ func (e *appEntry) syncAttachments(m *flaps.Machine) {
 			v.AttachedMachine = &machineID
 		case !mounted[volID] && holder == m.ID:
 			v.AttachedMachine = nil
+		}
+	}
+}
+
+// markInitialized marks the volumes attached to m initialized once m is
+// started: on Fly a volume gets its filesystem the first time a machine boots
+// on it, and keeps it. Callers must hold s.mu.
+func (e *appEntry) markInitialized(m *flaps.Machine) {
+	if m.State != flaps.StateStarted {
+		return
+	}
+	for _, v := range e.volumes {
+		if v.AttachedMachine != nil && *v.AttachedMachine == m.ID {
+			v.Initialized = true
 		}
 	}
 }
@@ -457,7 +551,39 @@ func cloneMachine(m *flaps.Machine) *flaps.Machine {
 	if m.Versions != nil {
 		c.Versions = append([]flaps.MachineVersion(nil), m.Versions...)
 	}
+	c.Events = slices.Clone(m.Events)
+	for i, ev := range c.Events {
+		if ev.Request == nil {
+			continue
+		}
+		req := *ev.Request
+		req.ExitEvent = clonePtr(req.ExitEvent)
+		req.RestartCount = clonePtr(req.RestartCount)
+		c.Events[i].Request = &req
+	}
+	if m.MinSecretsVersion != nil {
+		v := *m.MinSecretsVersion
+		c.MinSecretsVersion = &v
+	}
+	if m.Pending != nil {
+		p := *m.Pending
+		p.Launch = slices.Clone(p.Launch)
+		p.Request.Config = cloneMachine(&flaps.Machine{Config: p.Request.Config}).Config
+		if v := p.Request.MinSecretsVersion; v != nil {
+			msv := *v
+			p.Request.MinSecretsVersion = &msv
+		}
+		c.Pending = &p
+	}
 	return &c
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // clonePorts deep-copies a service's ports, including each port's Handlers
@@ -499,6 +625,7 @@ func (s *Store) CreateVolume(app string, v flaps.Volume) (flaps.Volume, error) {
 	if !ok {
 		return flaps.Volume{}, ErrAppNotFound
 	}
+	v.HostStatus = s.effectiveHost(e.hosts[volumeHostKey(v.ID)])
 	stored := cloneVolume(&v)
 	e.volumes[v.ID] = stored
 	return *cloneVolume(stored), nil
@@ -537,6 +664,7 @@ func (s *Store) CreateVolumeInZone(app string, v flaps.Volume, policy ZonePolicy
 			break
 		}
 	}
+	v.HostStatus = s.effectiveHost(e.hosts[volumeHostKey(v.ID)])
 	stored := cloneVolume(&v)
 	e.volumes[v.ID] = stored
 	return *cloneVolume(stored), nil
@@ -569,7 +697,8 @@ func (s *Store) ListVolumes(app string) ([]flaps.Volume, error) {
 	return out, nil
 }
 
-// UpdateVolume applies fn to a stored volume and returns a copy.
+// UpdateVolume applies fn to a stored volume and returns a copy. Like
+// UpdateMachine, it keeps the volume's host_status.
 func (s *Store) UpdateVolume(app, id string, fn func(v *flaps.Volume) error) (flaps.Volume, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -577,9 +706,11 @@ func (s *Store) UpdateVolume(app, id string, fn func(v *flaps.Volume) error) (fl
 	if err != nil {
 		return flaps.Volume{}, err
 	}
+	host := v.HostStatus
 	if err := fn(v); err != nil {
 		return flaps.Volume{}, err
 	}
+	v.HostStatus = host
 	return *cloneVolume(v), nil
 }
 
@@ -597,6 +728,7 @@ func (s *Store) DeleteVolume(app, id string) (flaps.Volume, error) {
 	}
 	out := *cloneVolume(v)
 	delete(s.apps[app].volumes, id)
+	delete(s.apps[app].hosts, volumeHostKey(id))
 	return out, nil
 }
 
@@ -700,25 +832,144 @@ func cloneSnapshot(snap flaps.VolumeSnapshot) flaps.VolumeSnapshot {
 	return snap
 }
 
-// ---- secrets (apply-only: the store keeps a digest, never the value) ----
+// ---- secrets (apply-only: reads return a digest, never the value) ----
+//
+// The values themselves stay in memory, for backends that inject them into the
+// workloads they run (SecretValues); no API response carries them and nothing
+// writes them to disk.
 
-// SetSecret records (or replaces) a secret's digest and bumps the app's secrets
-// version. It returns the stored metadata (never a value) and the new version.
-func (s *Store) SetSecret(app, name, digest, now string) (flaps.AppSecret, uint64, error) {
+// MoveSecretsVersion makes the secrets version grow by perSecond from now on,
+// besides the one of each change, as Fly's does.
+func (s *Store) MoveSecretsVersion(clk clock.Clock, perSecond float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.secretsDrift = secretsDrift{clk: clk, start: clk.Now(), perSecond: perSecond}
+}
+
+// secretsDrift is the growth of the secrets version on its own since start:
+// none, for the zero value.
+type secretsDrift struct {
+	clk       clock.Clock
+	start     time.Time
+	perSecond float64
+}
+
+func (d secretsDrift) elapsed() time.Duration {
+	if d.clk == nil {
+		return 0
+	}
+	return d.clk.Now().Sub(d.start)
+}
+
+func (d secretsDrift) now() uint64 { return uint64(d.elapsed().Seconds() * d.perSecond) }
+
+// until is how long the growth takes to reach by, rounded up to a millisecond;
+// ok is false if it never does, or not within the longest time.Duration.
+func (d secretsDrift) until(by uint64) (wait time.Duration, ok bool) {
+	ms := math.Ceil(float64(by) / d.perSecond * 1000) // +Inf if it does not grow
+	if ms >= float64(math.MaxInt64/time.Millisecond) {
+		return 0, false
+	}
+	return max(0, time.Duration(ms)*time.Millisecond-d.elapsed()), true
+}
+
+// secretsVersion is the secrets version now. As on Fly there is one for all
+// apps: a change to any app's secrets moves it by one. Callers hold s.mu.
+func (s *Store) secretsVersion() uint64 {
+	return s.secretsWrites + s.secretsDrift.now()
+}
+
+// SecretsVersionIn returns how long the secrets version takes to reach version
+// with no further change to any secrets, zero if it already has; ok is false if
+// it never does.
+func (s *Store) SecretsVersionIn(version uint64) (wait time.Duration, ok bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if version <= s.secretsVersion() {
+		return 0, true
+	}
+	return s.secretsDrift.until(version - s.secretsWrites)
+}
+
+// nextSecretsVersion is the version of a change to an app's secrets. Callers
+// hold s.mu for writing.
+func (s *Store) nextSecretsVersion() uint64 {
+	s.secretsWrites++
+	return s.secretsVersion()
+}
+
+// SetSecret records (or replaces) a secret under a new secrets version. It
+// returns the stored metadata (never a value) and that version.
+func (s *Store) SetSecret(app, name, value, now string) (flaps.AppSecret, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.apps[app]
 	if !ok {
 		return flaps.AppSecret{}, 0, ErrAppNotFound
 	}
+	sec := e.setSecret(name, value, now)
+	return *cloneSecret(sec), s.nextSecretsVersion(), nil
+}
+
+// setSecret stores one secret's metadata and value; callers hold s.mu and take
+// the next version.
+func (e *appEntry) setSecret(name, value, now string) *flaps.AppSecret {
 	created := now
 	if existing, ok := e.secrets[name]; ok && existing.CreatedAt != nil {
 		created = *existing.CreatedAt
 	}
-	sec := &flaps.AppSecret{Name: name, Digest: digest, CreatedAt: &created, UpdatedAt: &now}
+	updated := now
+	sec := &flaps.AppSecret{Name: name, Digest: secretDigest(value), CreatedAt: &created, UpdatedAt: &updated}
 	e.secrets[name] = sec
-	e.secretsVer++
-	return *cloneSecret(sec), e.secretsVer, nil
+	if e.secretValues == nil {
+		e.secretValues = make(map[string]string)
+	}
+	e.secretValues[name] = value
+	return sec
+}
+
+// secretDigest digests a value so a change is observable through the API
+// without returning it.
+func secretDigest(value string) string {
+	sum := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// takeSecrets gives a machine whose version is new the secret values the app
+// has now, or none with SkipSecrets. The version keeps them for as long as it
+// lasts, as on Fly: however often it boots, secrets set later reach the
+// machine only with its next version. Callers hold s.mu.
+func (e *appEntry) takeSecrets(m *flaps.Machine) {
+	if m.SkipSecrets {
+		delete(e.versionSecrets, m.ID)
+		return
+	}
+	if e.versionSecrets == nil {
+		e.versionSecrets = make(map[string]map[string]string)
+	}
+	e.versionSecrets[m.ID] = maps.Clone(e.secretValues)
+}
+
+// SecretValues returns a copy of the secret values a machine's current version
+// runs with — for a backend to inject into it.
+func (s *Store) SecretValues(app, machineID string) (map[string]string, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, err := s.lookup(app, machineID); err != nil {
+		return nil, err
+	}
+	return maps.Clone(s.apps[app].versionSecrets[machineID]), nil
+}
+
+// SecretsVersion returns the secrets version now, for an app that exists: the
+// same for all of them.
+func (s *Store) SecretsVersion(app string) (uint64, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if _, ok := s.apps[app]; !ok {
+		return 0, ErrAppNotFound
+	}
+	return s.secretsVersion(), nil
 }
 
 // GetSecret returns a secret's metadata (never a value).
@@ -753,35 +1004,31 @@ func (s *Store) ListSecrets(app string) ([]flaps.AppSecret, error) {
 }
 
 // UpdateSecrets applies a batch atomically under one version bump: each name
-// maps to the digest to store, or to nil to delete that secret (deleting one
+// maps to the value to store, or to nil to delete that secret (deleting one
 // that does not exist is a no-op). It returns every secret's metadata after the
 // change, sorted by name, and the new version.
-func (s *Store) UpdateSecrets(app string, digests map[string]*string, now string) ([]flaps.AppSecret, uint64, error) {
+func (s *Store) UpdateSecrets(app string, values map[string]*string, now string) ([]flaps.AppSecret, uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.apps[app]
 	if !ok {
 		return nil, 0, ErrAppNotFound
 	}
-	for name, digest := range digests {
-		if digest == nil {
+	for name, value := range values {
+		if value == nil {
 			delete(e.secrets, name)
+			delete(e.secretValues, name)
 			continue
 		}
-		created := now
-		if existing, ok := e.secrets[name]; ok && existing.CreatedAt != nil {
-			created = *existing.CreatedAt
-		}
-		updated := now
-		e.secrets[name] = &flaps.AppSecret{Name: name, Digest: *digest, CreatedAt: &created, UpdatedAt: &updated}
+		e.setSecret(name, *value, now)
 	}
-	e.secretsVer++
+	version := s.nextSecretsVersion()
 	out := make([]flaps.AppSecret, 0, len(e.secrets))
 	for _, sec := range e.secrets {
 		out = append(out, *cloneSecret(sec))
 	}
 	slices.SortFunc(out, func(a, b flaps.AppSecret) int { return strings.Compare(a.Name, b.Name) })
-	return out, e.secretsVer, nil
+	return out, version, nil
 }
 
 // DeleteSecret removes a secret and bumps the version, returning the new version.
@@ -796,8 +1043,8 @@ func (s *Store) DeleteSecret(app, name string) (uint64, error) {
 		return 0, ErrSecretNotFound
 	}
 	delete(e.secrets, name)
-	e.secretsVer++
-	return e.secretsVer, nil
+	delete(e.secretValues, name)
+	return s.nextSecretsVersion(), nil
 }
 
 func cloneSecret(sec *flaps.AppSecret) *flaps.AppSecret {
@@ -870,9 +1117,19 @@ func (s *Store) SetCertificate(app string, cert flaps.CertificateDetailResponse)
 	if !ok {
 		return flaps.CertificateDetailResponse{}, ErrAppNotFound
 	}
-	stored := cert
+	stored := cloneCertificate(cert)
 	e.certs[cert.Hostname] = &stored
-	return stored, nil
+	return cloneCertificate(stored), nil
+}
+
+// cloneCertificate deep-copies a certificate: its entries, and each entry's
+// issued list, are slices. An empty list stays empty, not nil.
+func cloneCertificate(c flaps.CertificateDetailResponse) flaps.CertificateDetailResponse {
+	c.Certificates = slices.Clone(c.Certificates)
+	for i := range c.Certificates {
+		c.Certificates[i].Issued = slices.Clone(c.Certificates[i].Issued)
+	}
+	return c
 }
 
 // GetCertificate returns a certificate by hostname.
@@ -887,7 +1144,7 @@ func (s *Store) GetCertificate(app, hostname string) (flaps.CertificateDetailRes
 	if !ok {
 		return flaps.CertificateDetailResponse{}, ErrCertNotFound
 	}
-	return *c, nil
+	return cloneCertificate(*c), nil
 }
 
 // ListCertificates returns every certificate for an app, sorted by hostname.
@@ -900,10 +1157,23 @@ func (s *Store) ListCertificates(app string) ([]flaps.CertificateDetailResponse,
 	}
 	out := make([]flaps.CertificateDetailResponse, 0, len(e.certs))
 	for _, c := range e.certs {
-		out = append(out, *c)
+		out = append(out, cloneCertificate(*c))
 	}
 	slices.SortFunc(out, func(a, b flaps.CertificateDetailResponse) int { return strings.Compare(a.Hostname, b.Hostname) })
 	return out, nil
+}
+
+// AppForHostname returns the app that has a certificate for hostname, as Fly's
+// proxy routes a custom domain to the app holding its certificate.
+func (s *Store) AppForHostname(hostname string) (string, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for name, e := range s.apps {
+		if _, ok := e.certs[hostname]; ok {
+			return name, true
+		}
+	}
+	return "", false
 }
 
 // DeleteCertificate removes a certificate by hostname.
