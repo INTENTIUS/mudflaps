@@ -438,6 +438,82 @@ connect: permission denied`.
     mudflaps joins every app's network, so the machines it runs can reach its
     API too.
 
+## macOS, rootless Docker and Podman
+
+mudflaps can run on the host or in a container. The host is enough for machines,
+volumes, `exec`, events and output. Two features need more: the
+[proxy](proxy.md) connects to the containers' addresses, and `/.fly/api` is a Unix
+socket that mudflaps shares with the machines.
+
+| Daemon | mudflaps on the host | mudflaps in a container |
+| --- | --- | --- |
+| Docker Engine on Linux | everything | everything |
+| Docker Desktop on macOS | all but the proxy and `/.fly/api` | everything |
+| Rootless Docker | all but the proxy | everything |
+| Podman | see [below](#podman) | see [below](#podman) |
+
+The integration tests run on Docker Engine on Linux and on Docker Desktop on macOS.
+The rows of rootless Docker and Podman follow from how their networks and sockets
+are set up.
+
+### macOS
+
+Docker Desktop keeps its socket in the home directory. On the host, name it:
+
+```sh
+export DOCKER_HOST="unix://$HOME/.docker/run/docker.sock"
+mudflaps -backend docker -docker-platform linux/arm64
+```
+
+On Apple silicon `-docker-platform linux/arm64` pulls images that run without
+emulation. An image with only `linux/amd64` needs the default.
+
+Docker Desktop runs containers in a virtual machine, so the proxy and `/.fly/api`
+need mudflaps in a container too. There the socket is
+`/var/run/docker.sock`, of group `0`, and the data directory is a named volume:
+
+```sh
+docker build -t mudflaps:local .
+docker volume create mudflaps-data
+docker run --rm --name mudflaps --group-add 0 \
+  -p 127.0.0.1:4280:4280 -p 127.0.0.1:8080:8080 \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v mudflaps-data:/var/lib/mudflaps \
+  -e MUDFLAPS_DATA_VOLUME=mudflaps-data \
+  mudflaps:local -backend docker -docker-platform linux/arm64 \
+  -proxy-addr :8080 -docker-clean-on-exit
+```
+
+With the Compose example above, set `DOCKER_GID=0`.
+
+### Rootless Docker
+
+The socket is the user's:
+
+```sh
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/docker.sock"
+```
+
+The containers' network is in a namespace of its own, which the host has no route
+to: for the proxy, run mudflaps in a container. Mount
+`$XDG_RUNTIME_DIR/docker.sock` at `/var/run/docker.sock`, and use `--group-add 0`,
+since the user's own group is group `0` in the container. `guest` limits need
+cgroup v2 with systemd.
+
+### Podman
+
+Podman serves the Docker API on a socket of its own once that is enabled:
+
+```sh
+systemctl --user enable --now podman.socket
+export DOCKER_HOST="unix://$XDG_RUNTIME_DIR/podman/podman.sock"
+```
+
+With root it is `unix:///run/podman/podman.sock`. mudflaps needs version 1.41 of the
+Docker API there. In a container, `/.fly/api` needs version 1.45; the log line
+`docker backend ready` says which version is in use. Rootless Podman has a network
+namespace of its own, as rootless Docker does.
+
 ## Not modeled
 
 - `config.containers`: a create or an update with containers answers `400`, since
